@@ -83,6 +83,15 @@ object UpdateSchedule {
 
     fun shouldNotify(latestVersion: String, lastNotifiedVersion: String?): Boolean =
         latestVersion.isNotBlank() && latestVersion != lastNotifiedVersion
+
+    /**
+     * True when a quiet check is done for this interval: the app is up to date, or the update it
+     * found was already shown to the user. With [news] (an update not shown yet) the check is not
+     * ticked off, so the notice comes back if the app stops before the user has seen it; a failed
+     * check never counts.
+     */
+    fun countsAsChecked(result: UpdateCheck, news: Boolean): Boolean =
+        result is UpdateCheck.UpToDate || (result is UpdateCheck.Available && !news)
 }
 
 /** Pure parts of the check, unit-tested. */
@@ -180,10 +189,18 @@ object SelfUpdater {
         }
     }
 
+    /** Removes update files left in the cache, but never while one is being downloaded or installed. */
     fun cleanCache(context: Context) {
+        if (job?.isActive == true || _install.value !is UpdateInstall.Idle) return
         val dir = context.applicationContext.cacheDir
-        scope.launch { cleanCachedApks(dir) }
+        scope.launch {
+            // Asked again here: a download may have started since this was queued
+            if (job?.isActive == true || _install.value !is UpdateInstall.Idle) return@launch
+            cleanCachedApks(dir)
+        }
     }
+
+    private var quietJob: Job? = null
 
     fun checkQuietlyIfDue(context: Context, currentVersion: String, interval: UpdateCheckInterval) {
         if (currentVersion.isBlank() || interval == UpdateCheckInterval.OFF) return
@@ -192,23 +209,30 @@ object SelfUpdater {
         val now = System.currentTimeMillis()
         val lastChecked = prefs.getLong(KEY_LAST_CHECKED_MS, 0L)
         if (!UpdateSchedule.shouldCheck(interval, lastChecked, now)) return
-        scope.launch {
+        // One at a time (the screen can be created twice in a row), and not while a notice is waiting
+        if (quietJob?.isActive == true || _quietAvailable.value != null) return
+        quietJob = scope.launch {
             val result = runCatching { fetch(currentVersion) }.getOrNull() ?: return@launch
-            if (result is UpdateCheck.UpToDate || result is UpdateCheck.Available) {
+            val news = result is UpdateCheck.Available &&
+                UpdateSchedule.shouldNotify(result.latest, prefs.getString(KEY_LAST_NOTIFIED_VERSION, null))
+            // An update the user has not been shown yet is not ticked off: the notice lives in
+            // memory only, and if the app is stopped first, the next start must find it again
+            if (UpdateSchedule.countsAsChecked(result, news)) {
                 prefs.edit().putLong(KEY_LAST_CHECKED_MS, System.currentTimeMillis()).apply()
             }
-            if (result is UpdateCheck.Available) {
-                val notified = prefs.getString(KEY_LAST_NOTIFIED_VERSION, null)
-                if (UpdateSchedule.shouldNotify(result.latest, notified)) {
-                    _quietAvailable.value = result
-                }
-            }
+            if (news) _quietAvailable.value = result as UpdateCheck.Available
         }
     }
 
-    fun openQuietUpdate() {
+    /**
+     * The user opened the notice. That counts as this interval's check, so closing the window
+     * without installing brings the notice back after the interval, not every time the app opens.
+     */
+    fun openQuietUpdate(context: Context) {
         val available = _quietAvailable.value ?: return
         _quietAvailable.value = null
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_LAST_CHECKED_MS, System.currentTimeMillis()).apply()
         _install.value = UpdateInstall.Idle
         _check.value = available
     }
@@ -217,7 +241,10 @@ object SelfUpdater {
         val available = _quietAvailable.value ?: return
         _quietAvailable.value = null
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_LAST_NOTIFIED_VERSION, available.latest).apply()
+            .edit()
+            .putString(KEY_LAST_NOTIFIED_VERSION, available.latest)
+            .putLong(KEY_LAST_CHECKED_MS, System.currentTimeMillis())
+            .apply()
     }
 
     fun startCheck(currentVersion: String) {

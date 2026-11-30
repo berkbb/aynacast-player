@@ -20,6 +20,7 @@ static jmethodID g_midOnVideoFrame = nullptr;
 static jmethodID g_midOnAudioPacket = nullptr;
 static jmethodID g_midOnAudioConfig = nullptr;
 static jmethodID g_midOnVolumeChanged = nullptr;
+static jmethodID g_midOnRemoteControl = nullptr;
 static jmethodID g_midOnNowPlayingMetadata = nullptr;
 static jmethodID g_midOnCoverArt = nullptr;
 static jmethodID g_midOnPlaybackProgress = nullptr;
@@ -205,6 +206,8 @@ Java_com_babadogan_aynacast_tv_engine_AirPlayNativeBridge_initNativeServer(
         g_midOnAudioPacket = findMethod(env, clazz, "onAudioPacket", "([BJ)V");
         g_midOnAudioConfig = findMethod(env, clazz, "onAudioConfig", "(IIII)V");
         g_midOnVolumeChanged = findMethod(env, clazz, "onVolumeChanged", "(F)V");
+        g_midOnRemoteControl = findMethod(env, clazz, "onRemoteControl",
+                                          "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V");
         g_midOnNowPlayingMetadata = findMethod(env, clazz, "onNowPlayingMetadata",
                                                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
         g_midOnCoverArt = findMethod(env, clazz, "onCoverArt", "([B)V");
@@ -320,6 +323,22 @@ Java_com_babadogan_aynacast_tv_engine_AirPlayNativeBridge_initNativeServer(
         if (e && g_listenerObj && g_midOnVolumeChanged) {
             e->CallVoidMethod(g_listenerObj, g_midOnVolumeChanged, static_cast<jfloat>(volumeDb));
             clearPendingException(e, "onVolumeChanged");
+        }
+    });
+
+    g_server->setRemoteControlCallback([](const std::string& dacpId, const std::string& activeRemote,
+                                          const std::string& ipAddress, bool classic) {
+        JNIEnv* e = getJniEnv();
+        if (e && g_listenerObj && g_midOnRemoteControl) {
+            jstring jId = newJavaString(e, dacpId);
+            jstring jRemote = newJavaString(e, activeRemote);
+            jstring jIp = newJavaString(e, ipAddress);
+            e->CallVoidMethod(g_listenerObj, g_midOnRemoteControl, jId, jRemote, jIp,
+                              static_cast<jboolean>(classic ? JNI_TRUE : JNI_FALSE));
+            clearPendingException(e, "onRemoteControl");
+            if (jId) e->DeleteLocalRef(jId);
+            if (jRemote) e->DeleteLocalRef(jRemote);
+            if (jIp) e->DeleteLocalRef(jIp);
         }
     });
 

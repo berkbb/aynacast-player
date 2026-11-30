@@ -61,6 +61,8 @@ jetpack_compose_airplay/
 │   │   │   └── AvSync.kt                 # Optional timestamp A/V sync (UxPlay -vsync equivalent)
 │   │   ├── service/
 │   │   │   ├── AirPlayDaemonService.kt   # Foreground daemon, mDNS broadcast & network monitor
+│   │   │   ├── AirPlayMediaSession.kt    # System media session for AirPlay audio and video casts
+│   │   │   ├── DacpRemote.kt             # Remote control of the audio sender (DACP: play, pause, next, previous)
 │   │   │   └── BootReceiver.kt           # Autostart daemon on ACTION_BOOT_COMPLETED
 │   │   ├── session/
 │   │   │   └── AirPlaySessionManager.kt  # Reactive StateFlow session metrics & coordinator
@@ -73,7 +75,11 @@ jetpack_compose_airplay/
 │   │   │   ├── PairedDevicesDialog.kt    # Paired devices as icon cards (icon from the reported model, music note for Mac Music)
 │   │   │   ├── OverlayPermissionDialog.kt# "Display over other apps" prompt on launch (Android 10+)
 │   │   │   ├── localization/
-│   │   │   │   └── AirPlayStrings.kt     # Typed catalog: Turkish (default), English, Romanian
+│   │   │   │   ├── AppStrings.kt         # Every text as a function; one implementation per language
+│   │   │   │   ├── StringsTr.kt          # Turkish (default)
+│   │   │   │   ├── StringsEn.kt          # English
+│   │   │   │   ├── StringsRo.kt          # Romanian
+│   │   │   │   └── AirPlayStrings.kt     # Facade the screens call: picks the table of the language in use
 │   │   │   └── theme/                    # Material 3 TV themes (System, Dark, Light)
 │   │   └── util/
 │   │       ├── DeviceIdentityHelper.kt   # Dynamic TV system name & MAC address resolution
@@ -150,7 +156,7 @@ Decoded PCM goes to `PcmJitterOutput`: the network thread appends to a queue, a 
 This project uses **Turkish as the Default Language**, with **English** and **Romanian** alongside.
 
 When adding a new user-facing string:
-1. Add a method in [`AirPlayStrings.kt`](app/src/main/java/com/babadogan/aynacast/tv/ui/localization/AirPlayStrings.kt) with an exhaustive `when (lang)` (`TR`, `EN`, `RO`); no `if (lang == TR) … else …` shortcuts, so the compiler flags a missing language.
+1. Each language has its own file under [`ui/localization/`](app/src/main/java/com/babadogan/aynacast/tv/ui/localization/): `StringsTr.kt`, `StringsEn.kt`, `StringsRo.kt`. Add a function to the `AppStrings` interface, implement it in all three files, and add its one-line counterpart to `AirPlayStrings.kt` (the facade the screens call). A text missing in one language does not compile; no text is written in the facade or in a screen.
 2. Add corresponding XML entries in:
    - `app/src/main/res/values/strings.xml` (Turkish)
    - `app/src/main/res/values-en/strings.xml` (English)

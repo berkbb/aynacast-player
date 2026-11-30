@@ -189,7 +189,7 @@ class AirPlaySettingsActivity : ComponentActivity() {
                         showOverlayPermission = !canDrawOverlays,
                         overlaySettingsUnavailable = overlayUnavailable,
                         quietUpdate = quietUpdate,
-                        onOpenQuietUpdate = { SelfUpdater.openQuietUpdate() },
+                        onOpenQuietUpdate = { SelfUpdater.openQuietUpdate(this@AirPlaySettingsActivity) },
                         onDismissQuietUpdate = { SelfUpdater.dismissQuietUpdate(this@AirPlaySettingsActivity) },
                         onShowMirroring = { startActivity(AirPlayPlayerActivity.createIntent(this@AirPlaySettingsActivity)) },
                         onGrantOverlayPermission = {
@@ -228,7 +228,11 @@ class AirPlaySettingsActivity : ComponentActivity() {
                                 pinRequired = appSettings.pinRequired,
                                 pairedDeviceCount = pairedDevices.size,
                                 updateCheckInterval = appSettings.updateCheckInterval,
-                                onUpdateCheckIntervalChanged = { settingsRepo.setUpdateCheckInterval(it) },
+                                onUpdateCheckIntervalChanged = {
+                                    settingsRepo.setUpdateCheckInterval(it)
+                                    // Turned on now: check now, not the next time this screen is created
+                                    SelfUpdater.checkQuietlyIfDue(this@AirPlaySettingsActivity, appVersion, it)
+                                },
                                 onResetSettings = {
                                     settingsRepo.resetToDefaults()
                                     if (settingsRepo.settings.value.receiverEnabled) {
@@ -1001,11 +1005,7 @@ fun AboutContent(
 ) {
     val scrollState = rememberScrollState()
     val storage = remember { readDeviceStorage() }
-    val storageLocale = when (currentLanguage) {
-        AppLanguage.TR -> Locale.forLanguageTag("tr-TR")
-        AppLanguage.EN -> Locale.ENGLISH
-        AppLanguage.RO -> Locale.forLanguageTag("ro-RO")
-    }
+    val storageLocale = currentLanguage.locale
 
     Column(
         modifier = modifier

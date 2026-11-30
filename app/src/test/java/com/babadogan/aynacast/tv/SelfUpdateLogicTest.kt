@@ -114,4 +114,21 @@ class SelfUpdateLogicTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun anUpdateNotShownYetIsNotTickedOff() {
+        val available = UpdateCheck.Available("1.6.1", "1.6.0", null)
+        assertTrue(UpdateSchedule.countsAsChecked(UpdateCheck.UpToDate("1.6.0"), news = false))
+        assertTrue(UpdateSchedule.countsAsChecked(available, news = false))
+        assertFalse(UpdateSchedule.countsAsChecked(available, news = true))
+        assertFalse(UpdateSchedule.countsAsChecked(UpdateCheck.Failed, news = false))
+        assertFalse(UpdateSchedule.countsAsChecked(UpdateCheck.Unavailable, news = false))
+    }
+
+    @Test
+    fun everyLanguageHasItsLocale() {
+        assertEquals("tr-TR", com.babadogan.aynacast.tv.model.AppLanguage.TR.locale.toLanguageTag())
+        assertEquals("en", com.babadogan.aynacast.tv.model.AppLanguage.EN.locale.toLanguageTag())
+        assertEquals("ro-RO", com.babadogan.aynacast.tv.model.AppLanguage.RO.locale.toLanguageTag())
+    }
 }

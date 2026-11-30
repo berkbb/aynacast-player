@@ -58,9 +58,6 @@ import kotlinx.coroutines.delay
 class NowPlayingActivity : ComponentActivity() {
 
     companion object {
-        // Audio packets arriving within this window mean the track is playing (not paused).
-        private const val PLAYING_WINDOW_MS = 1_000L
-
         fun createIntent(context: Context): Intent =
             Intent(context, NowPlayingActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -105,9 +102,10 @@ class NowPlayingActivity : ComponentActivity() {
                 nowMs = SystemClock.elapsedRealtime()
             }
         }
-        val isPlaying = nowMs - AirPlaySessionManager.lastAudioPacketAtMs < PLAYING_WINDOW_MS
+        // The same "playing or paused" the system media session shows
+        val isPlaying by AirPlaySessionManager.isAudioFlowing.collectAsState()
         val position = if (nowPlaying.durationMs <= 0L) 0L else {
-            val advanced = if (isPlaying) nowMs - nowPlaying.positionUpdatedAtMs else 0L
+            val advanced = if (isPlaying) (nowMs - nowPlaying.positionUpdatedAtMs).coerceAtLeast(0L) else 0L
             (nowPlaying.positionMs + advanced).coerceIn(0L, nowPlaying.durationMs)
         }
 

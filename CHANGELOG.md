@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.7.0] - 2026-11-30
+
+### Added
+- **Remote control of AirPlay music (`DacpRemote`):** while an iPhone, iPad or Mac streams audio, the system media session now also offers `Play`, `Pause`, `Next` and `Previous`, so a launcher such as OtagHome can control the music from the TV. Tried live on 2026-11-30: all four work with an iPhone (iOS, modern AirPlay); with the macOS Music app (classic AirPlay) `Play` and `Pause` work, and `Next` / `Previous` are not offered there, because the Music app answers them by ending its stream. The receiver takes the sender's `DACP-ID` and `Active-Remote` headers from the stream, finds the sender's control port on the local network (`_dacp._tcp`) and sends it plain DACP requests; commands go only to the address the stream itself comes from. The port is looked for only during an audio-only session, and only the connection that owns the session names the sender. Senders that offer no remote control keep `Stop` alone, as before. Unit: `DacpTest`, `AirPlayMediaSessionTest`.
+- **Paused music is shown as paused:** a sender that pauses keeps its stream open and just stops sending; the media session and the Now Playing screen now both tell playing from paused by the audio that arrives, keep the place the track had reached, and count on from there when it plays again. An iPhone closes its audio stream when paused while the session goes on: its track now stays in the media session as paused, so it can be played again from the TV (the Now Playing screen still closes on pause, as before). A paused iPhone also reports a position that runs on through the pause; a position reported while nothing plays is held back and used when the audio starts, so the place shown stays where the track was paused. A paused iPhone's control service is reported lost and found again every few seconds: the port is kept until a command cannot be delivered.
+- **Seeking a video cast from the TV:** the media session of a URL video cast now accepts `Seek`, `Fast forward` and `Rewind` (10-second steps, as the remote's left and right keys), kept inside the media, once the player is ready and the media has a length (not while loading, not for live streams).
+
+### Changed
+- **One file per language:** the texts moved out of the single `AirPlayStrings.kt` into `StringsTr.kt`, `StringsEn.kt` and `StringsRo.kt` behind the `AppStrings` interface, so a text missing in one language does not compile. `AirPlayStrings` stays as the facade the screens call; no text changed.
+- **Lighter, more exact media session:** the track's details and cover art are published only when they change instead of with every progress report (twice a second during a cast), and the playback state only when it changes or the position jumps. The position of AirPlay music is published with the time the sender reported it, so a launcher's progress line no longer runs behind.
+
+### Fixed
+- **Update files removed mid-download:** the cache cleanup on opening the app no longer deletes an update that is being downloaded or installed.
+- **Update notice lost after a restart:** a found update that was not shown yet is no longer ticked off as checked, so its notice returns the next time the app opens; turning the automatic check on checks at once, and two checks no longer run side by side.
+- **Release build with a keystore but no password:** falls back to the debug key with a warning, as documented, instead of failing in the signing step.
+
+---
+
 ## [1.6.0] - 2026-11-20
 
 ### Added

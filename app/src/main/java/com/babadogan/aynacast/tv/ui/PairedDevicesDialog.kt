@@ -62,11 +62,7 @@ fun PairedDevicesDialog(
         if (devices.isEmpty()) onDismiss()
     }
     var confirmForgetAll by remember { mutableStateOf(false) }
-    val locale = when (language) {
-        AppLanguage.TR -> Locale("tr", "TR")
-        AppLanguage.EN -> Locale.ENGLISH
-        AppLanguage.RO -> Locale("ro", "RO")
-    }
+    val locale = language.locale
     val dateFormat = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale)
 
     TvFullScreenWindow(

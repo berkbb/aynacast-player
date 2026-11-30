@@ -1672,6 +1672,12 @@ RtspResponse RaopRtspServer::processRtspRequest(const RtspRequest& req, const st
             info.clientModel = clientModel_;
             if (verifyKeyConnection_ == connectionId) info.clientKey = verifyKey_;
         }
+        // Only the connection that owns the session names the sender to control: a RECORD from
+        // another device must not point the TV's Play and Pause at that device
+        if (onRemoteControl_ && sessionConnection_.load() == connectionId) {
+            onRemoteControl_(headerValue(req, "dacp-id"), headerValue(req, "active-remote"), clientIp,
+                             classicSession_.load());
+        }
         if (onClientConnected_) onClientConnected_(info);
         if (onStreamStarted_) onStreamStarted_();
 

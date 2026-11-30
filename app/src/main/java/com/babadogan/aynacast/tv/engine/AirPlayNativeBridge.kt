@@ -48,6 +48,14 @@ object AirPlayNativeBridge {
         /** Sender volume in AirPlay dB units (-30..0, -144 = mute). */
         fun onVolumeChanged(volumeDb: Float)
 
+        /**
+         * The sender's remote-control identity for the session that is starting: its `DACP-ID` and
+         * `Active-Remote` request headers (both empty when it sends none) and its address. Called
+         * before [onClientConnected]. [classic] is true for a classic AirPlay (RAOP, RSA) sender
+         * such as the macOS Music app. See [com.babadogan.aynacast.tv.service.DacpRemote].
+         */
+        fun onRemoteControl(dacpId: String, activeRemote: String, ipAddress: String, classic: Boolean)
+
         /** Now-playing track information (audio streaming); fields may be empty. */
         fun onNowPlayingMetadata(title: String, artist: String, album: String)
 

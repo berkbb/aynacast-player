@@ -55,7 +55,10 @@ import com.babadogan.aynacast.tv.util.DnsTxtRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -89,6 +92,7 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         private const val RTSP_PORT = 7000
+        private const val AUDIO_FLOW_CHECK_MS = 500L
         private const val NETWORK_REFRESH_DELAY_MS = 2_000L
         private const val DISCOVERY_REFRESH_MS = 60_000L
         private const val UNREGISTER_TIMEOUT_MS = 1_500L
@@ -117,13 +121,16 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var nsdPublisher: NsdPublisher? = null
     private var mediaSession: AirPlayMediaSession? = null
+    @Volatile private var dacpRemote: DacpRemote? = null
+    private var audioFlowJob: Job? = null
 
     private data class AirPlayMediaInputs(
         val isStreaming: Boolean,
         val isVideoActive: Boolean,
         val isAudioActive: Boolean,
         val nowPlaying: NowPlaying,
-        val clientName: String
+        val clientName: String,
+        val isAudioFlowing: Boolean = false
     )
 
     private var serverStarted = false
@@ -221,7 +228,8 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
             }
             .launchIn(serviceScope)
 
-        mediaSession = AirPlayMediaSession(this)
+        val remote = DacpRemote(this).also { dacpRemote = it }
+        mediaSession = AirPlayMediaSession(this, remote::send)
         val airPlayInputs = combine(
             AirPlaySessionManager.isStreaming,
             AirPlaySessionManager.isVideoActive,
@@ -230,13 +238,39 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
             AirPlaySessionManager.clientMetadata
         ) { streaming, video, audio, np, client ->
             AirPlayMediaInputs(streaming, video, audio, np, client.deviceName)
-        }
+        }.combine(AirPlaySessionManager.isAudioFlowing) { inputs, flowing -> inputs.copy(isAudioFlowing = flowing) }
+            // A sender that closed its audio stream on pause: its track stays in the media session
+            .combine(AirPlaySessionManager.pausedTrack) { inputs, paused ->
+                // While nothing plays, the kept track (with its place) stands for the session,
+                // unless the sender has named another track meanwhile
+                val current = inputs.nowPlaying
+                val keep = paused != null && !inputs.isAudioFlowing && (!current.hasContent || current.title == paused.title)
+                if (keep) inputs.copy(nowPlaying = paused!!) else inputs
+            }
+        // The sender is looked for, and can be controlled, only in an audio-only session
+        combine(AirPlaySessionManager.isStreaming, AirPlaySessionManager.isVideoActive) { streaming, video -> streaming && !video }
+            .distinctUntilChanged()
+            .onEach { remote.setNeeded(it) }
+            .launchIn(serviceScope)
+        // A paused sender keeps its stream and stops sending: noticed by the packets, a few times a second
+        AirPlaySessionManager.isStreaming
+            .onEach { streaming ->
+                audioFlowJob?.cancel()
+                audioFlowJob = if (!streaming) null else serviceScope.launch {
+                    while (true) {
+                        delay(AUDIO_FLOW_CHECK_MS)
+                        AirPlaySessionManager.refreshAudioFlowing()
+                    }
+                }
+            }
+            .launchIn(serviceScope)
         combine(
             airPlayInputs,
             VideoCastSession.media,
             VideoCastSession.playback,
-            AppSettingsRepository.getInstance(this).settings.map { it.language }.distinctUntilChanged()
-        ) { ap, castMedia, castPlayback, lang ->
+            AppSettingsRepository.getInstance(this).settings.map { it.language }.distinctUntilChanged(),
+            remote.control
+        ) { ap, castMedia, castPlayback, lang, remoteControl ->
             resolveMediaSessionSnapshot(
                 isStreaming = ap.isStreaming,
                 isVideoActive = ap.isVideoActive,
@@ -245,7 +279,9 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
                 clientName = ap.clientName,
                 castMediaActive = castMedia != null,
                 castPlayback = castPlayback,
-                language = lang
+                language = lang,
+                remoteControl = remoteControl,
+                isAudioFlowing = ap.isAudioFlowing
             ) to if (castMedia == null) ap.nowPlaying.artwork else null
         }
             .distinctUntilChanged()
@@ -618,6 +654,10 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
         PinPairingManager.onClientConnected(deviceName, model, clientKey)
     }
 
+    override fun onRemoteControl(dacpId: String, activeRemote: String, ipAddress: String, classic: Boolean) {
+        dacpRemote?.connect(dacpId, activeRemote, ipAddress, canSkip = Dacp.canSkip(classic))
+    }
+
     override fun onStreamStarted() {
         Log.i(TAG, "AirPlay session started (RECORD).")
         nowPlayingShownForSession = false
@@ -628,6 +668,7 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
 
     override fun onStreamStopped() {
         Log.i(TAG, "AirPlay stream stopped (TEARDOWN).")
+        dacpRemote?.clear()
         AirPlaySessionManager.notifyStreamStopped()
         VideoDecoderEngine.stopCodec()
         AudioPlaybackEngine.stop()
@@ -665,7 +706,7 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
         AudioPlaybackEngine.configure(codec, sampleRate, channels, samplesPerFrame)
         AirPlaySessionManager.notifyAudioActive(codec != AirPlayAudioFormat.CODEC_STOPPED)
         if (codec == AirPlayAudioFormat.CODEC_STOPPED) {
-            AirPlaySessionManager.clearNowPlaying()
+            AirPlaySessionManager.notifyAudioStopped()
         }
     }
 
@@ -916,6 +957,8 @@ class AirPlayDaemonService : Service(), AirPlayNativeBridge.AirPlayNativeListene
         VideoCastSession.stop()
         mediaSession?.release()
         mediaSession = null
+        dacpRemote?.release()
+        dacpRemote = null
         AirPlaySessionManager.notifyServiceRunning(false)
         cancelStreamNotification(this)
         cancelScreenNotification(this, PIN_NOTIFICATION_ID)

@@ -41,6 +41,11 @@ public:
     using AudioPacketCallback = std::function<void(const uint8_t* data, size_t size, uint64_t pts)>;
     using AudioConfigCallback = std::function<void(int codec, int sampleRate, int channels, int samplesPerFrame)>;
     using VolumeCallback = std::function<void(float volumeDb)>;
+    // The sender's DACP-ID and Active-Remote headers (both empty when it sends none) and its address:
+    // what a receiver needs to ask the sender to play, pause or change track. `classic` tells a
+    // classic AirPlay (RAOP, RSA) sender such as the macOS Music app from the others.
+    using RemoteControlCallback = std::function<void(const std::string& dacpId, const std::string& activeRemote,
+                                                     const std::string& ipAddress, bool classic)>;
     using MetadataCallback = std::function<void(const std::string& title, const std::string& artist, const std::string& album)>;
     // Empty data means "no artwork" (image/none).
     using CoverArtCallback = std::function<void(const uint8_t* data, size_t size)>;
@@ -74,6 +79,7 @@ public:
     void setAudioPacketCallback(AudioPacketCallback cb) { onAudioPacket_ = std::move(cb); }
     void setAudioConfigCallback(AudioConfigCallback cb) { onAudioConfig_ = std::move(cb); }
     void setVolumeCallback(VolumeCallback cb) { onVolumeChanged_ = std::move(cb); }
+    void setRemoteControlCallback(RemoteControlCallback cb) { onRemoteControl_ = std::move(cb); }
     // Now-playing information posted by the sender with SET_PARAMETER (audio streaming).
     void setMetadataCallback(MetadataCallback cb) { onMetadata_ = std::move(cb); }
     void setCoverArtCallback(CoverArtCallback cb) { onCoverArt_ = std::move(cb); }
@@ -258,6 +264,7 @@ private:
     AudioPacketCallback onAudioPacket_;
     AudioConfigCallback onAudioConfig_;
     VolumeCallback onVolumeChanged_;
+    RemoteControlCallback onRemoteControl_;
     MetadataCallback onMetadata_;
     CoverArtCallback onCoverArt_;
     ProgressCallback onProgress_;
