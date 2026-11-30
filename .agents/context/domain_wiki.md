@@ -16,7 +16,8 @@
   Android's media session so a launcher (OtagHome) shows and controls them. Mirroring publishes
   nothing.
   - Video cast: Play, Pause, Stop, and Seek / Fast forward / Rewind once the player is ready and
-    the media has a length.
+    the media has a length. The user reported on 2026-11-30 that these work on the TV (not
+    measured from the logs).
   - AirPlay audio: Stop always; Play, Pause, Next, Previous only when the sender accepts remote
     control (below).
   - Playing or paused is told by the audio packets arriving (`AirPlaySessionManager.isAudioFlowing`):
