@@ -26,7 +26,9 @@
   `iTunes_Ctrl_<DACP-ID>`), searched only during an audio-only session. Commands are plain HTTP
   GETs (`/ctrl-int/1/play`, `pause`, `nextitem`, `previtem`) sent only to the address the stream
   comes from. Senders without the service keep Stop alone. Tried live on 2026-11-30:
-  - iPhone (iOS, modern AirPlay): Play, Pause, Next and Previous all work.
+  - iPhone (iOS, modern AirPlay): Play, Pause, Next and Previous all work. An iPad sends the same
+    AirPlay 2 signal as an iPhone and is the same kind of sender to the receiver; it needs no
+    handling of its own (not connected separately).
   - macOS Music app (classic AirPlay, RSA): Play and Pause work. `nextitem` is accepted, then the
     Mac stops sending audio and closes the session about twelve seconds later while its own window
     goes on as if it played; so Next and Previous are not offered to classic senders
