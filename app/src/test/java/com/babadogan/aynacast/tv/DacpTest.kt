@@ -68,6 +68,67 @@ class DacpTest {
         assertEquals(300.0, castSeekTarget(900.0, 0.0, 300.0), 0.0)
     }
 
+    /** The answer a sender gives to [Dacp.srvQuery]: the question repeated, then one SRV record. */
+    private fun srvAnswer(transactionId: Int, port: Int, type: Int = 33, flags: Int = 0x8400): ByteArray {
+        val question = Dacp.srvQuery("A1B2C3D4E5F60718", transactionId)
+        val out = java.io.ByteArrayOutputStream()
+        fun u16(value: Int) {
+            out.write((value ushr 8) and 0xFF)
+            out.write(value and 0xFF)
+        }
+        u16(transactionId); u16(flags); u16(1); u16(1); u16(0); u16(0)
+        out.write(question, 12, question.size - 12)
+        u16(0xC00C) // the name: a pointer to the question's
+        u16(type); u16(1); u16(0); u16(120)
+        val host = byteArrayOf(5) + "phone".toByteArray(Charsets.US_ASCII) + byteArrayOf(5) + "local".toByteArray(Charsets.US_ASCII) + byteArrayOf(0)
+        u16(6 + host.size)
+        u16(0); u16(0); u16(port)
+        out.write(host, 0, host.size)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun theSenderIsAskedForTheSrvRecordOfItsControlService() {
+        val query = Dacp.srvQuery("A1B2C3D4E5F60718", 0x1234)
+        // Header: the number, a standard query, one question
+        assertEquals(listOf(0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0), query.take(12).map { it.toInt() and 0xFF })
+        val name = "\u001CiTunes_Ctrl_A1B2C3D4E5F60718\u0005_dacp\u0004_tcp\u0005local\u0000"
+        assertEquals(name, String(query, 12, query.size - 16, Charsets.US_ASCII))
+        // SRV, class IN
+        assertEquals(listOf(0, 33, 0, 1), query.takeLast(4).map { it.toInt() })
+    }
+
+    @Test
+    fun thePortIsReadFromTheSendersAnswer() {
+        val answer = srvAnswer(0x1234, 62337)
+        assertEquals(62337, Dacp.srvPort(answer, answer.size, 0x1234))
+        // In a larger receive buffer only the bytes that arrived count
+        assertEquals(62337, Dacp.srvPort(answer.copyOf(1500), answer.size, 0x1234))
+    }
+
+    @Test
+    fun anAnswerThatIsNotOursOrIsBrokenGivesNoPort() {
+        val answer = srvAnswer(0x1234, 62337)
+        // Another question's answer, a question instead of an answer, another record type, port 0
+        assertEquals(null, Dacp.srvPort(answer, answer.size, 0x4321))
+        val question = srvAnswer(0x1234, 62337, flags = 0)
+        assertEquals(null, Dacp.srvPort(question, question.size, 0x1234))
+        val text = srvAnswer(0x1234, 62337, type = 16)
+        assertEquals(null, Dacp.srvPort(text, text.size, 0x1234))
+        val noPort = srvAnswer(0x1234, 0)
+        assertEquals(null, Dacp.srvPort(noPort, noPort.size, 0x1234))
+        // Cut short anywhere: never a port, never an exception
+        for (length in 0 until answer.size) {
+            assertEquals("cut at $length", null, Dacp.srvPort(answer, length, 0x1234))
+            assertEquals("cut at $length", null, Dacp.srvPort(answer.copyOf(length), length, 0x1234))
+        }
+        // A length beyond the bytes, and counts that promise more records than there are
+        assertEquals(null, Dacp.srvPort(answer, answer.size + 1, 0x1234))
+        val greedy = srvAnswer(0x1234, 62337, type = 16).also { it[7] = 9 }
+        assertEquals(null, Dacp.srvPort(greedy, greedy.size, 0x1234))
+        assertEquals(null, Dacp.srvPort(ByteArray(64) { 0xFF.toByte() }, 64, 0xFFFF))
+    }
+
     @Test
     fun aClassicSenderIsNotAskedToChangeTrack() {
         assertFalse(Dacp.canSkip(classicSender = true))

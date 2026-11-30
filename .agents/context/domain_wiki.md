@@ -24,7 +24,9 @@
     a paused sender keeps its stream open and stops sending.
 - **Remote control of the sender** (`DacpRemote`): the sender's `DACP-ID` and `Active-Remote`
   headers come with RECORD; its control port is found over `_dacp._tcp` (service
-  `iTunes_Ctrl_<DACP-ID>`), searched only during an audio-only session. Commands are plain HTTP
+  `iTunes_Ctrl_<DACP-ID>`), searched only during an audio-only session: by the network search and,
+  because some TVs' Wi-Fi drops the multicast announcements that search needs, also by a DNS
+  question for the SRV record sent to the sender's own address on port 5353. Commands are plain HTTP
   GETs (`/ctrl-int/1/play`, `pause`, `nextitem`, `previtem`) sent only to the address the stream
   comes from. Senders without the service keep Stop alone. Tried live on 2026-11-30:
   - iPhone (iOS, modern AirPlay): Play, Pause, Next and Previous all work. An iPad sends the same

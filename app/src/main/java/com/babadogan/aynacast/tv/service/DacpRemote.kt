@@ -9,6 +9,9 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.ByteArrayOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ExecutorService
@@ -22,6 +25,11 @@ import java.util.concurrent.Executors
 object Dacp {
     const val SERVICE_TYPE = "_dacp._tcp"
     private const val SERVICE_PREFIX = "iTunes_Ctrl_"
+    /** The port every mDNS responder also answers direct questions on. */
+    const val MDNS_PORT = 5353
+    private const val DNS_TYPE_SRV = 33
+    private const val DNS_CLASS_IN = 1
+    private const val DNS_HEADER_BYTES = 12
 
     enum class Command(val path: String) {
         PLAY("play"),
@@ -54,6 +62,79 @@ object Dacp {
      */
     fun canSkip(classicSender: Boolean): Boolean = !classicSender
 
+    /**
+     * A DNS question for the SRV record (the port) of [dacpId]'s control service, to be sent
+     * straight to the sender's own address on [MDNS_PORT]. A responder answers such a question to
+     * the asker alone, so the port is found even where the TV's Wi-Fi drops the multicast
+     * announcements the network search depends on (seen live on 2026-11-30: the search found
+     * nothing during two sessions in a row while the sender answered a direct question at once).
+     * [dacpId] must have passed [isValidId].
+     */
+    fun srvQuery(dacpId: String, transactionId: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun u16(value: Int) {
+            out.write((value ushr 8) and 0xFF)
+            out.write(value and 0xFF)
+        }
+        u16(transactionId)
+        u16(0) // a standard query
+        u16(1) // one question
+        u16(0); u16(0); u16(0)
+        for (label in listOf(SERVICE_PREFIX + dacpId, "_dacp", "_tcp", "local")) {
+            val bytes = label.toByteArray(Charsets.US_ASCII)
+            out.write(bytes.size)
+            out.write(bytes, 0, bytes.size)
+        }
+        out.write(0)
+        u16(DNS_TYPE_SRV)
+        u16(DNS_CLASS_IN)
+        return out.toByteArray()
+    }
+
+    /**
+     * The port in the first SRV answer of [response] (its first [length] bytes), or null when it
+     * is not the answer to the question sent with [transactionId], carries no usable port or is cut
+     * short or malformed. The bytes come from the network: every read is checked against [length].
+     */
+    fun srvPort(response: ByteArray, length: Int, transactionId: Int): Int? {
+        if (length < DNS_HEADER_BYTES || length > response.size) return null
+        fun u16(at: Int): Int = ((response[at].toInt() and 0xFF) shl 8) or (response[at + 1].toInt() and 0xFF)
+        if (u16(0) != (transactionId and 0xFFFF)) return null
+        if ((u16(2) and 0x8000) == 0) return null // not a response
+        var at = DNS_HEADER_BYTES
+        // Steps over a name: labels up to the closing zero, or up to a pointer to an earlier name
+        fun skipName(): Boolean {
+            while (at < length) {
+                val size = response[at].toInt() and 0xFF
+                when {
+                    size == 0 -> { at += 1; return true }
+                    (size and 0xC0) == 0xC0 -> { at += 2; return at <= length }
+                    else -> at += 1 + size
+                }
+            }
+            return false
+        }
+        repeat(u16(4)) {
+            if (!skipName()) return null
+            at += 4 // type and class
+        }
+        repeat(u16(6)) {
+            // type, class, time to live and data length follow the name
+            if (!skipName() || at + 10 > length) return null
+            val type = u16(at)
+            val dataLength = u16(at + 8)
+            at += 10
+            if (at + dataLength > length) return null
+            // SRV data: priority, weight, port, target
+            if (type == DNS_TYPE_SRV && dataLength >= 6) {
+                val port = u16(at + 4)
+                if (port in 1..65535) return port
+            }
+            at += dataLength
+        }
+        return null
+    }
+
     /** True for a 2xx status line (senders answer 204 No Content). */
     fun isSuccess(statusLine: String?): Boolean =
         statusLine != null && Regex("""^HTTP/1\.[01] 2\d\d(\s.*)?$""").matches(statusLine.trim())
@@ -69,7 +150,8 @@ data class RemoteControl(val playPause: Boolean, val skip: Boolean) {
 /**
  * Remote control of the sender of the current AirPlay audio session: Play, Pause, Next, Previous.
  *
- * The control port is found on the local network (`_dacp._tcp`); commands go only to the address
+ * The control port is found on the local network (`_dacp._tcp`) and, at the same time, by asking
+ * the sender itself ([Dacp.srvQuery]), whichever answers first; commands go only to the address
  * the stream itself comes from. Senders that advertise no such service (or send no DACP-ID) simply
  * leave [control] at nothing, and the media session then offers Stop alone, as before.
  *
@@ -93,6 +175,8 @@ internal class DacpRemote(context: Context) {
     private var discovery: NsdManager.DiscoveryListener? = null
     private var target: Target? = null
     private var startTries = 0
+    /** The sender that is being asked directly (see [askSenderLocked]); one round of questions each. */
+    private var asking: Wanted? = null
 
     private val _control = MutableStateFlow(RemoteControl.NONE)
     /** What can be asked of the sender; nothing until its control port is known. */
@@ -132,12 +216,68 @@ internal class DacpRemote(context: Context) {
                 target = null
                 _control.value = RemoteControl.NONE
                 startTries = 0
+                asking = null
                 retryHandler.removeCallbacksAndMessages(null)
                 discovery?.let { listener -> runCatching { nsdManager?.stopServiceDiscovery(listener) } }
                 discovery = null
             }
             if (request != null && discovery == null) startDiscoveryLocked(request)
+            if (request != null && target == null && asking != request) {
+                asking = request
+                askSenderLocked(request, ASK_TRIES)
+            }
         }
+    }
+
+    /** True while [request] is still the sender looked for and its port is not known yet. */
+    private fun stillLookingLocked(request: Wanted): Boolean =
+        wanted == request && needed && !released && target == null
+
+    /**
+     * Asks the sender itself for its control port, [triesLeft] times: the sender announces the
+     * service a moment after the stream starts, so the first questions may go unanswered.
+     */
+    private fun askSenderLocked(request: Wanted, triesLeft: Int) {
+        val worker = executor ?: return
+        runCatching {
+            worker.execute {
+                val port = runCatching { askPort(request) }.getOrNull()
+                val found = synchronized(lock) {
+                    when {
+                        !stillLookingLocked(request) -> false
+                        port != null -> {
+                            target = Target(request.host, port, request.activeRemote, request.canSkip)
+                            _control.value = RemoteControl(playPause = true, skip = request.canSkip)
+                            true
+                        }
+                        else -> {
+                            if (triesLeft > 1) {
+                                retryHandler.postDelayed({
+                                    synchronized(lock) {
+                                        if (stillLookingLocked(request)) askSenderLocked(request, triesLeft - 1)
+                                    }
+                                }, ASK_RETRY_MS)
+                            }
+                            false
+                        }
+                    }
+                }
+                if (found) Log.i(TAG, "Sender remote control ready on port $port (asked directly)")
+            }
+        }
+    }
+
+    /** One question to the sender's own address; null when it does not answer in time. */
+    private fun askPort(request: Wanted): Int? = DatagramSocket().use { socket ->
+        // Connected: only what comes back from the sender's address and port is received
+        socket.connect(InetSocketAddress(request.host, Dacp.MDNS_PORT))
+        socket.soTimeout = ASK_TIMEOUT_MS
+        val transactionId = (System.nanoTime() and 0xFFFF).toInt()
+        val query = Dacp.srvQuery(request.dacpId, transactionId)
+        socket.send(DatagramPacket(query, query.size))
+        val answer = DatagramPacket(ByteArray(ANSWER_BYTES), ANSWER_BYTES)
+        socket.receive(answer)
+        Dacp.srvPort(answer.data, answer.length, transactionId)
     }
 
     /** Starts the search for [request]; a start that fails is tried again a few times. */
@@ -195,8 +335,8 @@ internal class DacpRemote(context: Context) {
                     val port = info.port
                     if (port !in 1..65535) return
                     synchronized(lock) {
-                        // Still the session this search was started for
-                        if (wanted != request || !needed || released) return
+                        // Still the session this search was started for, and not answered directly meanwhile
+                        if (!stillLookingLocked(request)) return
                         target = Target(request.host, port, request.activeRemote, request.canSkip)
                         _control.value = RemoteControl(playPause = true, skip = request.canSkip)
                     }
@@ -244,6 +384,7 @@ internal class DacpRemote(context: Context) {
             discovery?.let { listener -> runCatching { nsdManager?.stopServiceDiscovery(listener) } }
             discovery = null
             startTries = 0
+            asking = null
         }
         update { }
     }
@@ -255,5 +396,9 @@ internal class DacpRemote(context: Context) {
         const val RESOLVE_RETRY_MS = 700L
         const val START_TRIES = 3
         const val START_RETRY_MS = 2_000L
+        const val ASK_TRIES = 15
+        const val ASK_TIMEOUT_MS = 1_000
+        const val ASK_RETRY_MS = 1_000L
+        const val ANSWER_BYTES = 1_500
     }
 }
