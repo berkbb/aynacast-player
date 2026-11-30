@@ -40,8 +40,8 @@ android {
         applicationId = "com.babadogan.aynacast.tv"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.6.0"
+        versionCode = 11
+        versionName = "1.7.0"
 
         ndk {
             abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
@@ -57,7 +57,7 @@ android {
 
     signingConfigs {
         create("release") {
-            if (releaseStoreFile != null) {
+            if (releaseStoreFile != null && releaseStorePassword != null) {
                 storeFile = rootProject.file(releaseStoreFile)
                 storePassword = releaseStorePassword
                 keyAlias = signingValue("keyAlias", "AYNACAST_KEY_ALIAS") ?: "babadogan-tv"
@@ -69,11 +69,15 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (releaseStoreFile != null) {
+            signingConfig = if (releaseStoreFile != null && releaseStorePassword != null) {
                 signingConfigs.getByName("release")
             } else {
                 // Keeps local builds working; debug-signed APKs cannot update installed TVs
-                logger.warn("AynaCast: no release keystore (keystore.properties, AYNACAST_KEYSTORE_FILE or ~/.signing/babadogan-tv-release.p12); signing release with the debug key.")
+                if (releaseStoreFile != null) {
+                    logger.warn("AynaCast: the release keystore was found but its password was not (keystore.properties, AYNACAST_KEYSTORE_PASSWORD or the macOS Keychain item); signing release with the debug key. Do not publish this build: installed TVs cannot update to it.")
+                } else {
+                    logger.warn("AynaCast: no release keystore (keystore.properties, AYNACAST_KEYSTORE_FILE or ~/.signing/babadogan-tv-release.p12); signing release with the debug key.")
+                }
                 signingConfigs.getByName("debug")
             }
             proguardFiles(
