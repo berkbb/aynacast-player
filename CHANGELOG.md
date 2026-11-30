@@ -7,10 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [1.7.1] - 2026-11-30
 
 ### Fixed
-- **Play, Pause, Next and Previous missing on some TVs:** the sender's control port was only looked for with the network search (`_dacp._tcp`), which depends on multicast announcements; a TV whose Wi-Fi drops them never found it, and the media session then offered `Stop` alone (seen live on 2026-11-30 on an Android 11 TV: nothing found during two sessions in a row). The receiver now also asks the sender itself, with a DNS question for the service's SRV record sent to the sender's own address on port 5353, up to 15 times about two seconds apart; whichever way answers first is used. Unit: `DacpTest`.
+- **Play, Pause, Next and Previous missing on some TVs:** the sender's control port was only looked for with the network search (`_dacp._tcp`), which depends on multicast announcements; a TV whose Wi-Fi drops them never found it, and the media session then offered `Stop` alone (seen live on 2026-11-30 on an Android 11 TV behind a Wi-Fi mesh node: nothing found during two sessions in a row). The receiver now also asks the sender itself, with a DNS question for the service's SRV record sent to the sender's own address on port 5353, up to 15 times about two seconds apart; whichever way answers first is used. Tried live on that TV on 2026-11-30 with an iPhone and with the macOS Music app: in both sessions the direct question found the port (within 2 seconds and within half a second) while the network search did not. Unit: `DacpTest`.
 
 ---
 
