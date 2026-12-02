@@ -40,6 +40,21 @@ class SelfUpdateLogicTest {
     }
 
     @Test
+    fun ignoresAssetNamesThatAreNotPlainFileNames() {
+        val abis = arrayOf("armeabi-v7a")
+        for (name in listOf("../../files/x-armeabi-v7a-release.apk", "sub/AynaCastTV-v9-armeabi-v7a-release.apk",
+            "..\\x-armeabi-v7a-release.apk", "/data/x-universal-release.apk", ".hidden-armeabi-v7a-release.apk",
+            "a\u0000b-armeabi-v7a-release.apk")) {
+            assertFalse(name, SelfUpdateLogic.isPlainFileName(name))
+            assertNull(name, SelfUpdateLogic.selectApk(listOf(ReleaseApk(name, "https://example.com/x.apk", 1, null)), abis))
+        }
+        // The real one next to a hostile one is still chosen
+        val mixed = listOf(ReleaseApk("../x-armeabi-v7a-release.apk", "https://example.com/bad.apk", 1, null)) + assets
+        assertEquals("https://example.com/armeabi-v7a.apk", SelfUpdateLogic.selectApk(mixed, abis)?.url)
+        assertTrue(SelfUpdateLogic.isPlainFileName("AynaCastTV-v1.7.1-universal-release.apk"))
+    }
+
+    @Test
     fun buildsTheCheckResult() {
         assertEquals(UpdateCheck.Available("1.5.2", "1.5.1", null), SelfUpdateLogic.checkFor("v1.5.2", "1.5.1", null))
         assertEquals(UpdateCheck.UpToDate("1.5.2"), SelfUpdateLogic.checkFor("v1.5.2", "1.5.2", null))

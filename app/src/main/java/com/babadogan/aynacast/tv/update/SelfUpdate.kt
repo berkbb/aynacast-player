@@ -113,9 +113,16 @@ object SelfUpdateLogic {
         return false
     }
 
+    /**
+     * The download is saved under the asset's name, which the server supplies: only a plain file
+     * name will do, never one that could lead out of the cache folder.
+     */
+    fun isPlainFileName(name: String): Boolean =
+        name.isNotBlank() && name.none { it == '/' || it == '\\' || it.code < 0x20 } && !name.startsWith(".")
+
     /** Release APKs are named AynaCastTV-v<version>-<abi>-release.apk; universal is the fallback. */
     fun selectApk(assets: List<ReleaseApk>, supportedAbis: Array<String>): ReleaseApk? {
-        val apks = assets.filter { it.name.endsWith("-release.apk") && it.url.isNotBlank() }
+        val apks = assets.filter { isPlainFileName(it.name) && it.name.endsWith("-release.apk") && it.url.isNotBlank() }
         return supportedAbis.asSequence()
             .mapNotNull { abi -> apks.firstOrNull { it.name.endsWith("-$abi-release.apk") } }
             .firstOrNull()
