@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [1.7.2] - 2026-12-02
 
 ### Security
 - **One request could end the app:** `POST /play` in the legacy text form with nothing after `Content-Location:` threw `std::out_of_range` on a connection thread, and an uncaught exception there terminates the whole process (service, playback and screens). The empty location is now answered with `400`, and no server thread lets an exception out any more: connection, mirroring video, audio, timing and accept threads log it and carry on (a connection is closed, the audio thread skips one packet). The expansion of YouTube's condensed playlists, whose size the sender chooses, is capped at 32 MB. Native host tests: the request itself, an exception thrown from a callback on a connection thread and on the audio thread, the playlist cap.
