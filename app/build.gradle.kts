@@ -25,6 +25,9 @@ fun keychainPassword(): String? = runCatching {
     }.standardOutput.asText.get().trim()
 }.getOrNull()?.ifEmpty { null }
 val releaseStorePassword = releaseStoreFile?.let { signingValue("storePassword", "AYNACAST_KEYSTORE_PASSWORD") ?: keychainPassword() }
+// Set by package_tv.sh for a release package: a build that cannot be signed with the release key
+// then fails instead of quietly using the debug key. A plain local assembleRelease is not affected.
+val requireReleaseSigning = System.getenv("AYNACAST_REQUIRE_RELEASE_SIGNING") == "1"
 
 android {
     namespace = "com.babadogan.aynacast.tv"
@@ -73,6 +76,14 @@ android {
                 signingConfigs.getByName("release")
             } else {
                 // Keeps local builds working; debug-signed APKs cannot update installed TVs
+                if (requireReleaseSigning) {
+                    throw GradleException(
+                        "AynaCast: this release package must be signed with the release key, but " +
+                            (if (releaseStoreFile != null) "the keystore's password was not found" else "no release keystore was found") +
+                            " (keystore.properties, AYNACAST_KEYSTORE_* or ~/.signing/babadogan-tv-release.p12 with its Keychain item). " +
+                            "For a local test build: AYNACAST_ALLOW_UNVERIFIED_SIGNING=1 ./package_tv.sh release"
+                    )
+                }
                 if (releaseStoreFile != null) {
                     logger.warn("AynaCast: the release keystore was found but its password was not (keystore.properties, AYNACAST_KEYSTORE_PASSWORD or the macOS Keychain item); signing release with the debug key. Do not publish this build: installed TVs cannot update to it.")
                 } else {
