@@ -6,5 +6,5 @@
 3. Native core changed: `./tools/native-host-tests/run.sh`.
 4. Fix any failure before reporting; after three failed attempts on the same problem, stop and ask
    the user.
-5. For a release, run `./package_tv.sh release` and check the signing line it prints against
-   `release-cert.sha256`.
+5. For a release, run `./package_tv.sh release`: it stops with an error and leaves `dist/` empty
+   when the signing certificate does not match `release-cert.sha256` or cannot be checked.

@@ -43,8 +43,9 @@ current request. Commands sent to a sender (pause, next) change what plays on th
 device: say so before testing them.
 
 ### 7. Release signing
-Installed TVs only accept updates signed with the certificate in `release-cert.sha256`. Check the
-signature of a package before publishing it (`package_tv.sh` reports a mismatch).
+Installed TVs only accept updates signed with the certificate in `release-cert.sha256`. `package_tv.sh release`
+refuses a package whose signature does not match or cannot be checked; never publish one built
+with `AYNACAST_ALLOW_UNVERIFIED_SIGNING=1`.
 
 ### 8. English documentation
 All Markdown files, including everything under `.agents/`, are written in English.

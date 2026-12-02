@@ -30,3 +30,15 @@
 - **One file per language**: the texts lived in one file with a `when (lang)` per text. They are
   split into `StringsTr` / `StringsEn` / `StringsRo` behind `AppStrings`; a text missing in one
   language does not compile.
+- **An exception on a server thread ends the app**: one `substr` on `npos` in the legacy `/play`
+  parser, reached by a single request from any device on the network, terminated the process. Fix
+  the parser and keep a `catch (...)` at every thread's edge (`logCaught`); a test throws from the
+  harness's callbacks to prove the edge holds.
+- **Bounds checks subtract, they do not add**: `offset + 4 + naluLen > length` is fine with a
+  64-bit `size_t` and wraps on the 32-bit TVs the app ships to. The host tests are 64-bit, so the
+  check is a template (`avccNalFits`) the harness runs with 32-bit sizes.
+- **A counter that a lock resets is not a limit**: the PIN lock cleared its own count, so the
+  five-minute lock repeated forever (about 2,600 guesses a day). Count until a success, make each
+  lock longer, and store the count so a restart does not clear it.
+- **A warning is not a gate**: the packaging script printed the signing mismatch and still left a
+  finished-looking package in `dist/`. What must not be published has to fail the script.

@@ -11,7 +11,12 @@
 - **One sender at a time**: the connection that sends RECORD first owns the session
   (`sessionConnection_`); a second device's requests do not take it over silently.
 - **PIN pairing** (optional setting): devices pair with an on-screen code; classic AirPlay senders
-  use the code as an HTTP Digest password.
+  use the code as an HTTP Digest password. Wrong codes lock pairing for longer each time (5 minutes
+  doubling to 24 hours, `PinLockout`); the count is stored and survives a restart.
+- **Who may send what**: with the PIN off any device on the network may start a session. Even
+  then only the session's owner changes it (volume, track details, cover art, teardown), audio is
+  taken from the owner's address only, one address holds at most 12 connections, and bodies above
+  64 KB are read only from the owner or a casting session that waits for playlists.
 - **System media session** (`AirPlayMediaSession`): AirPlay audio and video casts are published to
   Android's media session so a launcher (OtagHome) shows and controls them. Mirroring publishes
   nothing.

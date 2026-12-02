@@ -18,7 +18,8 @@ Kotlin, `app/src/main/java/com/babadogan/aynacast/tv/`:
   `castSeekTarget`), `DacpRemote` (`Dacp` pure parts + discovery and sending), `BootReceiver`
 - `session/` - `AirPlaySessionManager` (state flows, `NowPlaying`), `VideoCastSession`,
   `ScreenTransitions`
-- `pairing/` - `PinPairingManager`, `PinPairingServer`, `ClassicDigest`, `ServerIdentityStore`
+- `pairing/` - `PinPairingManager`, `PinPairingServer`, `PinLockout` (wrong-code count and lock,
+  pure), `ClassicDigest`, `ServerIdentityStore`
 - `settings/` - `AppSettingsRepository`
 - `update/` - `SelfUpdate.kt` (`SelfUpdater`, `SelfUpdateLogic`, `UpdateSchedule`, `ApkDownloader`)
 - `ui/` - `AirPlaySettingsActivity` (home, Settings, About), `AirPlayPlayerActivity`,
