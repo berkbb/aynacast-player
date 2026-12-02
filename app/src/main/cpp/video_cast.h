@@ -55,6 +55,10 @@ public:
     // All connections of the casting session are gone.
     void onSessionClosed();
 
+    // True while this casting session waits for playlists from its sender (FCUP replies in /action),
+    // the only casting requests with a large body.
+    bool awaitsPlaylist(const std::string& sessionId);
+
     // Expands YouTube "#YT-EXT-CONDENSED-URL" media playlists. Returns false when the tag is malformed.
     static bool expandCondensedPlaylist(const std::string& playlist, std::string& out);
     // Every "<prefix>...m3u8" URI in a master playlist, in text order (UxPlay create_media_uri_table).

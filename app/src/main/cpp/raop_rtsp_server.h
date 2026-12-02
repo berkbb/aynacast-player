@@ -120,21 +120,29 @@ public:
 private:
     struct Worker {
         int fd;
+        uint32_t peerAddress; // IPv4, network byte order
         std::shared_ptr<std::atomic<bool>> done;
         std::thread thread;
     };
 
+    // Thread entry of an accept loop: an exception there is logged and the loop goes on.
+    void runAcceptLoop(int listenFd, bool isVideo);
     void acceptLoop(int listenFd, bool isVideo);
-    void spawnWorker(int fd, std::function<void()> body);
+    void spawnWorker(int fd, uint32_t peerAddress, std::function<void()> body);
     void reapFinishedWorkers();
     void stopAllWorkers();
 
     void handleClientConnection(int clientFd, const std::string& clientIp, uint64_t connectionId);
+    // bodyLimit: the largest body accepted for the request whose header was just read.
     bool readRtspRequest(int clientFd, std::string& pending, RtspRequest& req,
-                         const std::function<bool()>& shouldAbort);
+                         const std::function<bool()>& shouldAbort,
+                         const std::function<size_t(const RtspRequest&)>& bodyLimit);
     void handleVideoClientConnection(int clientFd);
 
     void audioUdpLoop();
+    // Audio and its control packets are only taken from the address the session came from
+    // (IPv4, network byte order); the UDP ports are otherwise open to the whole network.
+    bool isSessionSenderAddress(uint32_t address);
     void handleAudioDataPacket(uint8_t* packet, size_t length);
     void handleAudioControlPacket(uint8_t* packet, size_t length);
     void drainAudioBuffer();

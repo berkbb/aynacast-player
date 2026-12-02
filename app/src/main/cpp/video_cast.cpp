@@ -34,6 +34,9 @@ const char* const kMasterPlaylistName = "/master.m3u8";
 // Media playlist requests in flight at once. One, as UxPlay does: iOS (YouTube) dropped about a
 // third of the replies when 8 were requested together, and the cast never started.
 const size_t kMaxFcupInFlight = 1;
+// Largest playlist served after expanding condensed URLs. The sender chooses BASE-URI and the
+// number of lines, so without a bound one reply could ask for gigabytes.
+const size_t kMaxExpandedPlaylistBytes = 32 * 1024 * 1024;
 
 std::string xmlEscape(const std::string& in) {
     std::string out;
@@ -133,6 +136,21 @@ std::string attribute(const std::string& text, size_t from, const std::string& n
     return end == std::string::npos ? std::string() : text.substr(pos, end - pos);
 }
 
+// A URL as it may appear in the log: scheme, host and path. Query strings (and user info) carry
+// access tokens of the video service.
+std::string urlForLog(const std::string& url) {
+    std::string out = url.substr(0, url.find_first_of("?#"));
+    size_t scheme = out.find("://");
+    if (scheme != std::string::npos) {
+        size_t at = out.find('@', scheme + 3);
+        size_t slash = out.find('/', scheme + 3);
+        if (at != std::string::npos && (slash == std::string::npos || at < slash)) {
+            out.erase(scheme + 3, at - scheme - 2);
+        }
+    }
+    return out;
+}
+
 std::string httpDate() {
     char buf[64];
     std::time_t now = std::time(nullptr);
@@ -220,6 +238,7 @@ bool VideoCastHandler::expandCondensedPlaylist(const std::string& playlist, std:
                 expanded += rest.substr(0, slash + 1);
                 rest = rest.substr(slash + 1);
             }
+            if (out.size() + expanded.size() > kMaxExpandedPlaylistBytes) return false;
             out += expanded;
         } else {
             out += line;
@@ -372,8 +391,11 @@ void VideoCastHandler::handlePlay(const RtspRequest& req, RtspResponse& resp, co
         size_t pos = text.find("Content-Location:");
         if (pos != std::string::npos) {
             size_t begin = text.find_first_not_of(' ', pos + 17);
-            size_t end = text.find_first_of("\r\n", begin);
-            location = text.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+            // Only spaces after the name: no location (substr would throw on npos).
+            if (begin != std::string::npos) {
+                size_t end = text.find_first_of("\r\n", begin);
+                location = text.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+            }
         }
     }
     if (location.empty()) return reject();
@@ -395,7 +417,7 @@ void VideoCastHandler::handlePlay(const RtspRequest& req, RtspResponse& resp, co
         } else {
             size_t master = location.find(kMasterPlaylistName);
             if (master == std::string::npos) {
-                LOGW("Unsupported video location scheme: %s", location.c_str());
+                LOGW("Unsupported video location scheme: %s", urlForLog(location).c_str());
                 reject();
                 return;
             }
@@ -408,11 +430,11 @@ void VideoCastHandler::handlePlay(const RtspRequest& req, RtspResponse& resp, co
             fetchingPlaylists_ = true;
             if (!sendFcupRequestLocked(location, kMasterFcupIndex)) {
                 // /play can be handled before the sender's /reverse connection is attached.
-                LOGI("Fetching %s once the reverse event connection is up", location.c_str());
+                LOGI("Fetching %s once the reverse event connection is up", urlForLog(location).c_str());
             }
         }
     }
-    LOGI("Video casting requested: %s (start %.2f s)", location.c_str(), start);
+    LOGI("Video casting requested: %s (start %.2f s)", urlForLog(location).c_str(), start);
     if (playNow && cb.play) cb.play(location, start);
 }
 
@@ -603,7 +625,7 @@ bool VideoCastHandler::sendFcupRequestLocked(const std::string& url, size_t inde
        << "  <key>sessionID</key><integer>1</integer>\n"
        << "  <key>type</key><string>unhandledURLRequest</string>\n"
        << "</dict>\n" << kPlistFooter;
-    LOGI("FCUP request #%lld for %s", static_cast<long long>(requestId), url.c_str());
+    LOGI("FCUP request #%lld for %s", static_cast<long long>(requestId), urlForLog(url).c_str());
     if (!sendEventLocked(ss.str())) {
         pendingFcupUrl_ = url; // retried if the sender opens a new reverse connection
         pendingFcupIndex_ = index;
@@ -650,6 +672,11 @@ void VideoCastHandler::attachReverseConnection(int fd, const std::string& sessio
 void VideoCastHandler::detachReverseConnection(int fd) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (reverseFd_ == fd) reverseFd_ = -1;
+}
+
+bool VideoCastHandler::awaitsPlaylist(const std::string& sessionId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fetchingPlaylists_ && !sessionId.empty() && sessionId == sessionId_;
 }
 
 void VideoCastHandler::updatePlayback(const PlaybackInfo& info) {

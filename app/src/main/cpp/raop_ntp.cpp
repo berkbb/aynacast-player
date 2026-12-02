@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 
 #define TAG "AirPlayNTP"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -160,20 +161,27 @@ void NtpClient::run() {
     int64_t nextSend = monotonicNowNs();
     uint8_t buffer[128];
     while (running_.load()) {
-        int64_t now = monotonicNowNs();
-        if (now >= nextSend) {
-            sendRequest();
-            ++requestCount_;
-            nextSend = now + (requestCount_ <= kBurstRequests ? kBurstIntervalNs : kSteadyIntervalNs);
-        }
-        int waitMs = static_cast<int>(std::min<int64_t>((nextSend - now) / 1000000LL + 1, kReceiveTimeoutMs));
-        pollfd pfd{fd_, POLLIN, 0};
-        if (poll(&pfd, 1, std::max(waitMs, 1)) <= 0 || !(pfd.revents & POLLIN)) continue;
+        // An uncaught exception on this thread would terminate the app: skip this round instead.
+        try {
+            int64_t now = monotonicNowNs();
+            if (now >= nextSend) {
+                nextSend = now + (requestCount_ < kBurstRequests ? kBurstIntervalNs : kSteadyIntervalNs);
+                ++requestCount_;
+                sendRequest();
+            }
+            int waitMs = static_cast<int>(std::min<int64_t>((nextSend - now) / 1000000LL + 1, kReceiveTimeoutMs));
+            pollfd pfd{fd_, POLLIN, 0};
+            if (poll(&pfd, 1, std::max(waitMs, 1)) <= 0 || !(pfd.revents & POLLIN)) continue;
 
-        ssize_t n = recv(fd_, buffer, sizeof(buffer), 0);
-        int64_t received = monotonicNowNs();
-        if (n >= 32) {
-            handleResponse(buffer, static_cast<size_t>(n), received);
+            ssize_t n = recv(fd_, buffer, sizeof(buffer), 0);
+            int64_t received = monotonicNowNs();
+            if (n >= 32) {
+                handleResponse(buffer, static_cast<size_t>(n), received);
+            }
+        } catch (const std::exception& e) {
+            LOGW("NTP timing round skipped: %s", e.what());
+        } catch (...) {
+            LOGW("NTP timing round skipped: unknown exception");
         }
     }
 }

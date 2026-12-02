@@ -7,6 +7,14 @@
 
 namespace airplay {
 
+// Whether a NAL unit of naluLen bytes, after its 4-byte length prefix at [offset], lies inside
+// [length] bytes. Written without additions: where size_t has 32 bits (armeabi-v7a)
+// "offset + 4 + naluLen" wraps around for a hostile length and the check would pass.
+template <typename Size>
+constexpr bool avccNalFits(Size offset, uint32_t naluLen, Size length) {
+    return offset <= length && length - offset >= 4 && naluLen <= length - offset - 4;
+}
+
 enum NalUnitType {
     NAL_UNKNOWN = 0,
     NAL_SLICE_NON_IDR = 1,

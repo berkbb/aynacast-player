@@ -5,6 +5,7 @@
 #include <ctime>
 #include <cstdio>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 using namespace airplay;
 static long long nowNs() {
@@ -21,7 +22,11 @@ int main() {
     server.setStreamStoppedCallback([]() { printf("EVT stopped\n"); });
     server.setVideoStoppedCallback([]() { printf("EVT videostopped\n"); });
     server.setAudioConfigCallback([](int codec, int sr, int ch, int spf) { printf("EVT audioconfig codec=%d sr=%d ch=%d spf=%d\n", codec, sr, ch, spf); });
-    server.setAudioPacketCallback([](const uint8_t*, size_t n, uint64_t pts) { printf("EVT audiopacket size=%zu pts=%llu now=%lld\n", n, (unsigned long long)pts, nowNs()); });
+    server.setAudioPacketCallback([](const uint8_t*, size_t n, uint64_t pts) {
+        // The driver's way to make the audio thread throw: no exception may leave a server thread.
+        if (n == 1313) throw std::runtime_error("injected by the harness (audio thread)");
+        printf("EVT audiopacket size=%zu pts=%llu now=%lld\n", n, (unsigned long long)pts, nowNs());
+    });
     server.setVolumeCallback([](float db) { printf("EVT volume %.2f\n", db); });
     server.getVideoParser().setSpsPpsCallback([](const std::vector<uint8_t>& s, const std::vector<uint8_t>& p) { printf("EVT spspps sps=%zu pps=%zu\n", s.size(), p.size()); });
     server.getVideoParser().setFrameCallback([](const uint8_t*, size_t n, uint64_t pts, bool key) { printf("EVT frame size=%zu key=%d pts=%llu now=%lld\n", n, key ? 1 : 0, (unsigned long long)pts, nowNs()); });
@@ -62,7 +67,11 @@ int main() {
         return false;
     });
     VideoCastHandler::Callbacks cast;
-    cast.play = [](const std::string& url, double start) { printf("EVT castplay url=%s start=%.2f\n", url.c_str(), start); };
+    cast.play = [](const std::string& url, double start) {
+        // ...and a connection thread.
+        if (url.find("harness-throw") != std::string::npos) throw std::runtime_error("injected by the harness (connection thread)");
+        printf("EVT castplay url=%s start=%.2f\n", url.c_str(), start);
+    };
     cast.seek = [](double pos) { printf("EVT castseek %.2f\n", pos); };
     cast.rate = [](float rate) { printf("EVT castrate %.2f\n", rate); };
     cast.stop = []() { printf("EVT caststop\n"); };
@@ -87,6 +96,30 @@ int main() {
             info.rate = rate;
             info.readyToPlay = ready != 0;
             server.updateVideoCastPlayback(info);
+            printf("ACK\n");
+            continue;
+        }
+        if (line == "SELFTEST") {
+            // Checks the socket tests cannot reach on a 64-bit host.
+            // The NAL length check with the 32-bit size_t of armeabi-v7a: offset + 4 + naluLen wraps there.
+            bool nal = avccNalFits<uint32_t>(0, 4, 8) && avccNalFits<uint32_t>(8, 8, 20) &&
+                       !avccNalFits<uint32_t>(0, 5, 8) && !avccNalFits<uint32_t>(0, 0xFFFFFFFCu, 1000) &&
+                       !avccNalFits<uint32_t>(996, 0xFFFFFFFFu, 1000) && !avccNalFits<uint32_t>(8, 0xFFFFFFF8u, 1000) &&
+                       !avccNalFits<uint32_t>(998, 1, 1000) && !avccNalFits<uint32_t>(1001, 1, 1000) &&
+                       avccNalFits<uint32_t>(0xFFFFFFF0u, 11, 0xFFFFFFFFu) && !avccNalFits<uint32_t>(0xFFFFFFF0u, 12, 0xFFFFFFFFu);
+            printf("EVT selftest nal32 %s\n", nal ? "ok" : "FAIL");
+            // A condensed playlist whose expansion would take ~40 GB is refused, a normal one is not.
+            std::string big = "#EXTM3U\n#YT-EXT-CONDENSED-URL:BASE-URI=\"" + std::string(200000, 'b') +
+                              "\",PARAMS=\"sq\",PREFIX=\"s/\"\n";
+            for (int i = 0; i < 200000; ++i) big += "#EXTINF:5.0,\ns/1\n";
+            std::string small = "#EXTM3U\n#YT-EXT-CONDENSED-URL:BASE-URI=\"https://h.example/v\",PARAMS=\"sq\",PREFIX=\"s/\"\n"
+                                "#EXTINF:5.0,\ns/7\n";
+            std::string out;
+            bool bigRefused = !VideoCastHandler::expandCondensedPlaylist(big, out);
+            size_t bigSize = out.size();
+            bool smallOk = VideoCastHandler::expandCondensedPlaylist(small, out) &&
+                           out.find("\nhttps://h.example/v/sq/7\n") != std::string::npos;
+            printf("EVT selftest playlistbound %s size=%zu\n", bigRefused && smallOk ? "ok" : "FAIL", bigSize);
             printf("ACK\n");
             continue;
         }

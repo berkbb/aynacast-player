@@ -78,7 +78,8 @@ void H264StreamParser::parsePayload(const uint8_t* payload, size_t length, uint6
 
         // Check if this is already an Annex B start code (0x00000001)
         if (naluLen == 1) {
-            const uint8_t nalHeader = payload[offset + 4];
+            // A start code that ends the payload has no NAL header behind it.
+            const uint8_t nalHeader = offset + 4 < length ? payload[offset + 4] : 0;
             uint8_t nalType = nalHeader & 0x1F;
 
             if (nalType == NAL_SLICE_IDR) {
@@ -101,7 +102,7 @@ void H264StreamParser::parsePayload(const uint8_t* payload, size_t length, uint6
         }
 
         // Validate AVCC nalu length
-        if (naluLen == 0 || offset + 4 + naluLen > length) {
+        if (naluLen == 0 || !avccNalFits(offset, naluLen, length)) {
             // Fallback: pass remaining bytes with Annex-B start code
             const uint8_t startCode[] = {0x00, 0x00, 0x00, 0x01};
             annexBBuffer_.insert(annexBBuffer_.end(), startCode, startCode + 4);

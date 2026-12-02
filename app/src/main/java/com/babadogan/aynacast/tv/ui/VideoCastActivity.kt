@@ -142,7 +142,7 @@ class VideoCastActivity : ComponentActivity() {
                     loadedSequence = media.sequence
                     appliedSeekId = 0L
                     appliedRateId = 0L
-                    Log.i(TAG, "Casting ${media.url} from ${media.startPositionSec}s")
+                    Log.i(TAG, "Casting ${VideoCastSession.urlForLog(media.url)} from ${media.startPositionSec}s")
                     firstFrameShown.value = false
                     exoPlayer.setMediaItem(MediaItem.fromUri(media.url), (media.startPositionSec * 1000).toLong())
                     exoPlayer.prepare()

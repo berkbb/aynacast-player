@@ -56,6 +56,21 @@ object VideoCastSession {
     private var seekId = 0L
     private var rateId = 0L
 
+    /**
+     * A media URL as it may appear in the log: scheme, host and path. Query strings (and user
+     * info) carry the video service's access tokens, and release builds log too.
+     */
+    fun urlForLog(url: String): String {
+        var out = url.substringBefore('?').substringBefore('#')
+        val scheme = out.indexOf("://")
+        if (scheme >= 0) {
+            val at = out.indexOf('@', scheme + 3)
+            val slash = out.indexOf('/', scheme + 3)
+            if (at >= 0 && (slash < 0 || at < slash)) out = out.removeRange(scheme + 3, at + 1)
+        }
+        return out
+    }
+
     @Synchronized
     fun play(url: String, startPositionSec: Double) {
         val next = ++sequence

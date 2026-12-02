@@ -103,4 +103,17 @@ class VideoCastSessionTest {
         assertEquals(0L, fresh.seekId)
         assertEquals(0L, fresh.rateId)
     }
+
+    @Test
+    fun testUrlsAreLoggedWithoutTokens() {
+        assertEquals("https://media.example/v/play.m3u8",
+            VideoCastSession.urlForLog("https://media.example/v/play.m3u8?token=SECRET&expire=1#frag"))
+        assertEquals("https://media.example/a.mp4", VideoCastSession.urlForLog("https://user:secret@media.example/a.mp4"))
+        assertEquals("https://media.example", VideoCastSession.urlForLog("https://user:secret@media.example?sig=SECRET"))
+        assertEquals("http://localhost:7000/master.m3u8", VideoCastSession.urlForLog("http://localhost:7000/master.m3u8"))
+        // An '@' in the path is not user info
+        assertEquals("https://media.example/@channel/a.mp4", VideoCastSession.urlForLog("https://media.example/@channel/a.mp4?t=SECRET"))
+        assertEquals("not a url", VideoCastSession.urlForLog("not a url"))
+        assertEquals("", VideoCastSession.urlForLog(""))
+    }
 }

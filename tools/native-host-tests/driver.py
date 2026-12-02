@@ -66,8 +66,12 @@ def field(event, name):
     return None
 
 
+_response_leftover = {}  # bytes read past the previous response, per socket
+
+
 def recv_response(sock):
-    buf = b""
+    # Two pipelined replies can arrive in one segment: what follows this response is kept for the next call.
+    buf = _response_leftover.pop(sock, b"")
     while b"\r\n\r\n" not in buf:
         chunk = sock.recv(4096)
         if not chunk:
@@ -79,6 +83,8 @@ def recv_response(sock):
     n = int(headers.get("content-length", "0"))
     while len(rest) < n:
         rest += sock.recv(4096)
+    if len(rest) > n:
+        _response_leftover[sock] = rest[n:]
     return lines[0], headers, rest[:n]
 
 
@@ -631,7 +637,8 @@ def closed_now(sock):
 
 
 refused = sum(1 for x in flood if closed_now(x))
-check(refused >= 5, f"connections beyond the cap are refused ({refused} of {len(flood)})")
+# One address gets 16 (loopback) of the 32 slots, so a single host cannot take them all
+check(refused >= len(flood) - 16, f"connections beyond the per-address cap are refused ({refused} of {len(flood)})")
 for x in flood: x.close()
 time.sleep(1.5)
 x = connect()
@@ -1093,6 +1100,182 @@ drain("EVT classicauth"); drain("EVT rsa")
 c.close()
 command("PIN OFF")
 
+# 16e. A connection without a session cannot set the volume, the track details or the cover art,
+# and with the PIN on these requests need a paired connection like SETUP and RECORD
+def other_address_socket(kind=socket.SOCK_STREAM):
+    """A socket bound to this machine's LAN address: sent to 127.0.0.1 it arrives from another
+    address than the loopback sender's. None when the machine has no such address."""
+    ip = lan_address()
+    if not ip:
+        return None
+    sock = socket.socket(socket.AF_INET, kind)
+    try:
+        sock.bind((ip, 0))
+    except OSError:
+        sock.close()
+        return None
+    sock.settimeout(3)
+    return sock
+
+
+drain("EVT")
+x = connect()
+x.sendall(request("SET_PARAMETER", "rtsp://x/20", 1, b"volume: -144.000000\r\n", "text/parameters")); st, _, _ = recv_response(x)
+check(st == "RTSP/1.0 200 OK" and wait_event("EVT volume", 0.3) is None, f"no session: a stranger's volume is not applied ({st})")
+x.sendall(request("SET_PARAMETER", "rtsp://x/20", 2, dmap("mlit", dmap("minm", b"Planted")), "application/x-dmap-tagged")); recv_response(x)
+x.sendall(request("SET_PARAMETER", "rtsp://x/20", 3, b"\xff\xd8" + os.urandom(2000), "image/jpeg")); recv_response(x)
+check(wait_event("EVT metadata", 0.3) is None and wait_event("EVT coverart", 0.1) is None,
+      "no session: a stranger's track details and cover art are not applied")
+x.sendall(request("TEARDOWN", "rtsp://x/20", 4)); st, _, _ = recv_response(x)
+check(st == "RTSP/1.0 200 OK" and wait_event("EVT", 0.3) is None, f"no session: TEARDOWN changes nothing ({st})")
+command("PIN ON")
+gated = []
+for i, method in enumerate(("SET_PARAMETER", "GET_PARAMETER", "FLUSH", "PAUSE", "TEARDOWN")):
+    x.sendall(request(method, "rtsp://x/20", 10 + i, b"volume: -30.000000\r\n", "text/parameters"))
+    gated.append(recv_response(x)[0])
+check(all(g == "RTSP/1.0 470 Connection Authorization Required" for g in gated) and wait_event("EVT volume", 0.3) is None,
+      f"PIN on: SET_PARAMETER, GET_PARAMETER, FLUSH, PAUSE and TEARDOWN need a paired connection ({set(gated)})")
+command("PIN OFF")
+x.close()
+
+# 16f. Request bodies: 8 MB only for the session's owner and a casting session awaiting playlists
+x = connect()
+x.sendall(b"SET_PARAMETER rtsp://x/21 RTSP/1.0\r\nCSeq: 1\r\nContent-Type: image/jpeg\r\nContent-Length: 8000000\r\n\r\n")
+check(closed_by_peer(x), "a connection without a session may not announce an 8 MB body")
+x.close()
+x = connect()
+x.sendall(f"POST /action HTTP/1.1\r\nX-Apple-Session-ID: {SID}\r\nContent-Type: application/x-apple-binary-plist\r\n"
+          f"Content-Length: 200000\r\n\r\n".encode())
+check(closed_by_peer(x), "a casting connection that is owed no playlist may not announce a large body")
+x.close()
+o = connect()
+o.sendall(request("SETUP", "rtsp://x/21", 1, pin_session, "application/x-apple-binary-plist")); recv_response(o)
+o.sendall(request("SET_PARAMETER", "rtsp://x/21", 2, b"\xff\xd8" + os.urandom(299998), "image/jpeg")); st, _, _ = recv_response(o)
+check(st == "RTSP/1.0 200 OK" and wait_event("EVT coverart") == "EVT coverart size=300000", f"the session's owner still sends large cover art ({st})")
+# Token-bearing URLs (checked against the log at the end): the query string must not be logged
+c = connect()
+st, _, _ = http(c, "POST", "/play", bplist({"Content-Location": "https://media.example/t.mp4?token=SECRETTOKEN123", "uuid": "T1"}),
+                "application/x-apple-binary-plist")
+check(wait_event("EVT castplay") == "EVT castplay url=https://media.example/t.mp4?token=SECRETTOKEN123 start=0.00",
+      "the player still gets the full URL")
+http(c, "POST", "/play", bplist({"Content-Location": "mlhls://localhost/master.m3u8?sig=SECRETSIG456", "uuid": "B1"}),
+     "application/x-apple-binary-plist")
+rev = open_reverse()
+head, fcup = read_event(rev)
+check(fcup is not None and fcup["request"]["FCUP_Response_URL"] == "mlhls://localhost/master.m3u8?sig=SECRETSIG456",
+      "the sender is asked for the full playlist URL")
+st = fcup_reply(c, fcup["request"]["FCUP_Response_RequestID"], fcup["request"]["FCUP_Response_URL"],
+                "#EXTM3U\n" + "#EXT-X-COMMENT:padding\n" * 9000 + "#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://cdn.example/v.m3u8\n")
+check(st == "HTTP/1.1 200 OK" and wait_event("EVT castplay") == "EVT castplay url=http://localhost:17000/master.m3u8 start=0.00",
+      f"a casting session that waits for playlists may post a large one ({st})")
+http(c, "POST", "/stop")
+wait_event("EVT caststop")
+c.close(); rev.close()
+time.sleep(0.3)
+drain("EVT cast")
+
+# 16g. A request that trickles in is dropped at its deadline (3 s in this build), not kept open
+x = connect()
+x.sendall(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n")  # the header never ends
+t0 = time.time()
+dropped = False
+while time.time() - t0 < 4.5 and not dropped:
+    try:
+        x.sendall(b"X-Pad: 1\r\n")
+    except OSError:
+        dropped = True
+    dropped = dropped or closed_now(x)
+    time.sleep(0.4)
+check(dropped, f"a trickled, never finished request is closed at the request deadline ({time.time() - t0:.1f}s)")
+x.close()
+
+# 16h. One LAN address gets 12 of the connection slots, and its datagrams are not the session's audio
+strangers = []
+for _ in range(16):
+    sock = other_address_socket()
+    if sock is None:
+        break
+    try:
+        sock.connect(("127.0.0.1", RTSP))
+        strangers.append(sock)
+    except OSError:
+        sock.close()
+time.sleep(0.3)
+if strangers:
+    refused = sum(1 for sock in strangers if closed_now(sock))
+    check(refused == len(strangers) - 12, f"a thirteenth connection from one LAN address is refused ({refused} of {len(strangers)} refused)")
+    o.sendall(request("POST", "/feedback", 3)); st, _, _ = recv_response(o)
+    check(st == "RTSP/1.0 200 OK", "the session's sender is not affected by another address's connections")
+else:
+    print("SKIP no non-loopback address: the per-address connection cap for LAN hosts did not run")
+for sock in strangers: sock.close()
+drain("EVT audio")
+o.sendall(request("SETUP", "rtsp://x/21", 4, asetup, "application/x-apple-binary-plist")); recv_response(o)
+wait_event("EVT audioconfig")
+u.sendto(rtp(1, 480, os.urandom(50)), ("127.0.0.1", AUDIO))
+ev = wait_event("EVT audiopacket", 1)
+check(ev is not None and field(ev, "size") == 50, f"audio from the session's sender plays ({ev})")
+stranger = other_address_socket(socket.SOCK_DGRAM)
+if stranger:
+    stranger.sendto(rtp(2, 960, os.urandom(60)), ("127.0.0.1", AUDIO))        # injected audio
+    stranger.sendto(rtp(30000, 960, os.urandom(61)), ("127.0.0.1", AUDIO))    # far sequence number: would reset the buffer
+    stranger.sendto(b"\x80\xd6\x00\x01" + rtp(2, 960, os.urandom(62)), ("127.0.0.1", AUDIO_CTRL))  # forged retransmission
+    check(wait_event("EVT audiopacket", 0.5) is None, "audio and control datagrams from another address are ignored")
+    stranger.close()
+else:
+    print("SKIP no non-loopback address: the audio source check did not run")
+u.sendto(rtp(2, 960, os.urandom(70)), ("127.0.0.1", AUDIO))
+ev = wait_event("EVT audiopacket", 1)
+check(ev is not None and field(ev, "size") == 70, f"the sender's next packet follows without a gap ({ev})")
+
+# 16i. No exception ends the process. The legacy text form of /play with nothing after
+# "Content-Location:" used to throw std::out_of_range on a connection thread (std::terminate)
+c = connect()
+st, _, _ = http(c, "POST", "/play", b"Content-Location:   ", "text/parameters")
+check(st == "HTTP/1.1 400 Bad Request" and proc.poll() is None, f"/play with an empty legacy Content-Location is refused, not fatal ({st})")
+c.close()
+c = connect()
+st, _, _ = http(c, "POST", "/play", b"Content-Location: http://media.example/legacy.mp4\r\nStart-Position: 0.0\r\n", "text/parameters")
+check(st == "HTTP/1.1 200 OK" and wait_event("EVT castplay") == "EVT castplay url=http://media.example/legacy.mp4 start=0.00",
+      f"the legacy text form of /play still works ({st})")
+http(c, "POST", "/stop"); wait_event("EVT caststop")
+c.close()
+# The harness throws from its callbacks for these two: an exception on a connection thread...
+c = connect()
+body = bplist({"Content-Location": "https://media.example/harness-throw.mp4", "uuid": "E1"})
+c.sendall(f"POST /play HTTP/1.1\r\nX-Apple-Session-ID: {SID}\r\nContent-Type: application/x-apple-binary-plist\r\n"
+          f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+check(closed_by_peer(c) and proc.poll() is None, "an exception on a connection thread closes that connection only")
+c.close()
+# ...and on the audio thread
+u.sendto(rtp(3, 1440, os.urandom(1313)), ("127.0.0.1", AUDIO))
+u.sendto(rtp(4, 1920, os.urandom(90)), ("127.0.0.1", AUDIO))
+ev = wait_event("EVT audiopacket", 1)
+check(ev is not None and field(ev, "size") == 90 and proc.poll() is None, f"an exception on the audio thread costs one packet, not the receiver ({ev})")
+x = connect()
+x.sendall(request("OPTIONS", "*", 1))
+check(recv_response(x)[0] == "RTSP/1.0 200 OK", "the receiver still answers after both exceptions")
+x.close()
+
+# 16j. Mirroring video: a start code that ends the payload and an AVCC length of 4 GB minus 4
+v = socket.create_connection(("127.0.0.1", VIDEO))
+drain("EVT frame")
+v.sendall(vpacket(0, b"\x00\x00\x00\x01"))
+ev = wait_event("EVT frame")
+check(ev is not None and field(ev, "size") == 4 and field(ev, "key") == 0, f"a start code with nothing behind it is not read past ({ev})")
+v.sendall(vpacket(0, struct.pack(">I", 0xFFFFFFFC) + os.urandom(40)))
+ev = wait_event("EVT frame")
+check(ev is not None and field(ev, "size") == 48 and proc.poll() is None, f"an impossible NAL length takes the fallback path ({ev})")
+v.close()
+o.sendall(request("TEARDOWN", "rtsp://x/21", 5)); recv_response(o)
+o.close()
+drain("EVT")
+# What sockets on a 64-bit host cannot show: the 32-bit length arithmetic and the playlist bound
+command("SELFTEST")
+check(wait_event("EVT selftest nal32") == "EVT selftest nal32 ok", "NAL length check holds with a 32-bit size_t (armeabi-v7a)")
+ev = wait_event("EVT selftest playlistbound")
+check(ev is not None and " ok " in ev, f"an oversized condensed playlist expansion is refused ({ev})")
+
 # 17. stop() with live, idle connections (RTSP + NTP) must return promptly and cleanly
 idle_rtsp = connect()
 idle_rtsp.sendall(request("SETUP", "rtsp://x/4", 1, session, "application/x-apple-binary-plist")); recv_response(idle_rtsp)
@@ -1108,5 +1291,7 @@ check(proc.returncode == 0, f"harness exited cleanly (rc={proc.returncode})")
 log = open(SERVER_LOG).read()
 own_ub = [l for l in log.splitlines() if "runtime error" in l and "tweetnacl.c" not in l and "alac.c" not in l]
 check("ERROR: AddressSanitizer" not in log and not own_ub, f"no ASan reports and no UBSan in project code {own_ub[:3]}")
+leaked = [t for t in ("SECRETTOKEN123", "SECRETSIG456") if t in log]
+check(not leaked and "media.example/t.mp4" in log, f"cast URLs are logged without their query string {leaked}")
 print("\nFAILURES:", len(failures))
 sys.exit(1 if failures else 0)

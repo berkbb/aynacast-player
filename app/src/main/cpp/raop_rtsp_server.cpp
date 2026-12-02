@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iterator>
 #include <sstream>
 #include <vector>
@@ -44,9 +45,25 @@ constexpr uint16_t kDefaultTimingPort = 7010;
 // UxPlay seeds the AAC-ELD clock 0.2 s after video arrival when no RTCP sync has arrived (DELAY_AAC).
 constexpr int64_t kAacInitialSyncDelayNs = 200 * 1000000LL;
 constexpr size_t kMaxRtspHeaderBytes = 64 * 1024;
+// Bodies this large (cover art, YouTube playlists) are only read from the connection that owns the
+// session or from a casting session that is waiting for playlists; see kMaxUnownedRtspBodyBytes.
 constexpr size_t kMaxRtspBodyBytes = 8 * 1024 * 1024;
-// Apple senders use a handful of connections each; this bounds threads and buffers per LAN host.
+// Everything a sender posts before it owns a session (pairing, SETUP plists, SDP, /play) is far
+// smaller, so a stranger cannot make the receiver buffer megabytes per connection.
+constexpr size_t kMaxUnownedRtspBodyBytes = 64 * 1024;
+// Bounds threads and buffers for the whole receiver...
 constexpr size_t kMaxConnections = 32;
+// ...and per address, so one LAN host cannot take every slot. Apple senders use a handful of
+// connections each (control, events, mirroring video, casting); the rest is room for the ones a
+// Wi-Fi drop leaves behind until TCP keep-alive clears them.
+constexpr size_t kMaxConnectionsPerHost = 12;
+// The TV's own player fetches the casting playlists over loopback and keeps connections pooled.
+constexpr size_t kMaxLoopbackConnections = 16;
+// A request must be complete this long after its first byte, however slowly it trickles in.
+#ifndef AIRPLAY_REQUEST_TIMEOUT_SEC
+#define AIRPLAY_REQUEST_TIMEOUT_SEC 30
+#endif
+constexpr auto kRequestTimeout = std::chrono::seconds(AIRPLAY_REQUEST_TIMEOUT_SEC);
 // Connections that own nothing (not the session, not casting) and stay silent are closed.
 #ifndef AIRPLAY_IDLE_TIMEOUT_SEC
 #define AIRPLAY_IDLE_TIMEOUT_SEC 120
@@ -74,6 +91,19 @@ constexpr int kRtspPollSeconds = 1;
 constexpr uint8_t kNoDataMarker[4] = {0x00, 0x68, 0x34, 0x00};
 // ALAC filler packets are exactly 44 bytes (12-byte RTP header + 32-byte payload).
 constexpr size_t kAlacFillerPacketBytes = 44;
+
+// Call inside catch (...): logs what was caught. No server thread lets an exception out, since
+// an uncaught one (std::out_of_range in a parser, std::bad_alloc on a hostile length) would
+// terminate the whole app: service, playback and UI.
+void logCaught(const char* where) {
+    try {
+        throw;
+    } catch (const std::exception& e) {
+        LOGE("Exception in %s: %s", where, e.what());
+    } catch (...) {
+        LOGE("Unknown exception in %s", where);
+    }
+}
 
 // RTSP methods this receiver understands; anything else is answered with 501 like UxPlay.
 bool isKnownMethod(const std::string& method) {
@@ -441,9 +471,9 @@ bool RaopRtspServer::start(int rtspPort, int videoPort) {
     videoServerFd_ = createTcpListener(videoPort_);
 
     isRunning_.store(true);
-    serverThread_ = std::thread(&RaopRtspServer::acceptLoop, this, serverFd_, false);
+    serverThread_ = std::thread(&RaopRtspServer::runAcceptLoop, this, serverFd_, false);
     if (videoServerFd_ >= 0) {
-        videoTcpThread_ = std::thread(&RaopRtspServer::acceptLoop, this, videoServerFd_, true);
+        videoTcpThread_ = std::thread(&RaopRtspServer::runAcceptLoop, this, videoServerFd_, true);
     }
     audioThread_ = std::thread(&RaopRtspServer::audioUdpLoop, this);
 
@@ -480,6 +510,19 @@ void RaopRtspServer::stop() {
     LOGI("AirPlay RTSP, Video & Audio Servers stopped cleanly.");
 }
 
+void RaopRtspServer::runAcceptLoop(int listenFd, bool isVideo) {
+    while (isRunning_.load()) {
+        try {
+            acceptLoop(listenFd, isVideo);
+            return;
+        } catch (...) {
+            // The receiver must keep receiving: back off and accept again.
+            logCaught(isVideo ? "the video accept loop" : "the RTSP accept loop");
+            usleep(100 * 1000);
+        }
+    }
+}
+
 void RaopRtspServer::acceptLoop(int listenFd, bool isVideo) {
     while (isRunning_.load()) {
         pollfd pfd{listenFd, POLLIN, 0};
@@ -513,13 +556,21 @@ void RaopRtspServer::acceptLoop(int listenFd, bool isVideo) {
         char clientIp[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &clientAddr.sin_addr, clientIp, sizeof(clientIp));
 
+        uint32_t peerAddress = clientAddr.sin_addr.s_addr;
         size_t activeConnections;
+        size_t fromThisHost;
         {
             std::lock_guard<std::mutex> lock(workersMutex_);
             activeConnections = workers_.size();
+            fromThisHost = static_cast<size_t>(std::count_if(workers_.begin(), workers_.end(), [peerAddress](const Worker& w) {
+                return w.peerAddress == peerAddress && !w.done->load();
+            }));
         }
-        if (activeConnections >= kMaxConnections) {
-            LOGW("Refusing connection from %s: %zu connections already open", clientIp, activeConnections);
+        bool loopback = (ntohl(peerAddress) >> 24) == 127;
+        if (activeConnections >= kMaxConnections ||
+            fromThisHost >= (loopback ? kMaxLoopbackConnections : kMaxConnectionsPerHost)) {
+            LOGW("Refusing connection from %s: %zu connections already open (%zu from this address)",
+                 clientIp, activeConnections, fromThisHost);
             close(clientFd);
             continue;
         }
@@ -531,30 +582,38 @@ void RaopRtspServer::acceptLoop(int listenFd, bool isVideo) {
             setsockopt(clientFd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
             LOGI("Accepted incoming video streaming TCP connection from %s:%d (TCP_NODELAY=1, SO_RCVBUF=2MB)",
                  clientIp, ntohs(clientAddr.sin_port));
-            spawnWorker(clientFd, [this, clientFd]() { handleVideoClientConnection(clientFd); });
+            spawnWorker(clientFd, peerAddress, [this, clientFd]() { handleVideoClientConnection(clientFd); });
         } else {
             enableTcpKeepAlive(clientFd);
             uint64_t connectionId = nextConnectionId_.fetch_add(1) + 1;
             LOGI("Accepted incoming AirPlay connection #%" PRIu64 " from %s:%d",
                  connectionId, clientIp, ntohs(clientAddr.sin_port));
             std::string ip(clientIp);
-            spawnWorker(clientFd, [this, clientFd, ip, connectionId]() {
+            spawnWorker(clientFd, peerAddress, [this, clientFd, ip, connectionId]() {
                 handleClientConnection(clientFd, ip, connectionId);
             });
         }
     }
 }
 
-void RaopRtspServer::spawnWorker(int fd, std::function<void()> body) {
-    auto done = std::make_shared<std::atomic<bool>>(false);
+void RaopRtspServer::spawnWorker(int fd, uint32_t peerAddress, std::function<void()> body) {
     std::lock_guard<std::mutex> lock(workersMutex_);
     try {
-        workers_.push_back(Worker{fd, done, std::thread([body = std::move(body), done]() {
-            body();
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        // Room first: a push_back that fails after the thread started would destroy a running thread.
+        workers_.reserve(workers_.size() + 1);
+        workers_.push_back(Worker{fd, peerAddress, done, std::thread([body = std::move(body), done]() {
+            // Last line of defence: whatever a connection handler lets through ends that
+            // connection, never the process.
+            try {
+                body();
+            } catch (...) {
+                logCaught("a connection thread");
+            }
             done->store(true);
         })});
-    } catch (const std::exception& e) {
-        LOGE("Failed to start connection thread: %s", e.what());
+    } catch (...) {
+        logCaught("starting a connection thread");
         close(fd);
     }
 }
@@ -661,68 +720,73 @@ void RaopRtspServer::handleVideoClientConnection(int clientFd) {
     payload.reserve(256 * 1024);
     uint64_t vPacketCount = 0;
 
-    while (isRunning_.load()) {
-        if (!recvExact(header, VIDEO_HEADER_SIZE)) break;
+    try {
+        while (isRunning_.load()) {
+            if (!recvExact(header, VIDEO_HEADER_SIZE)) break;
 
-        uint32_t payloadLen = static_cast<uint32_t>(header[0]) |
-                             (static_cast<uint32_t>(header[1]) << 8) |
-                             (static_cast<uint32_t>(header[2]) << 16) |
-                             (static_cast<uint32_t>(header[3]) << 24);
+            uint32_t payloadLen = static_cast<uint32_t>(header[0]) |
+                                 (static_cast<uint32_t>(header[1]) << 8) |
+                                 (static_cast<uint32_t>(header[2]) << 16) |
+                                 (static_cast<uint32_t>(header[3]) << 24);
 
-        uint8_t packetType = header[4];
+            uint8_t packetType = header[4];
 
-        // Sender NTP time of the frame. Unlike the timing protocol it omits the 1900->1970 seconds
-        // (UxPlay adds them before converting). Mapped to local monotonic time once NTP is synced.
-        uint64_t rawTimestamp = 0;
-        std::memcpy(&rawTimestamp, header + 8, sizeof(rawTimestamp));
-        int64_t remoteNs = NtpClient::ntpToNs(rawTimestamp) + kSecondsFrom1900To1970 * kSecondNs;
-        int64_t expected = 0;
-        videoArrivalOffsetNs_.compare_exchange_strong(expected, NtpClient::monotonicNowNs() - remoteNs);
-        uint64_t pts = static_cast<uint64_t>(ntp_.remoteToLocal(remoteNs));
+            // Sender NTP time of the frame. Unlike the timing protocol it omits the 1900->1970 seconds
+            // (UxPlay adds them before converting). Mapped to local monotonic time once NTP is synced.
+            uint64_t rawTimestamp = 0;
+            std::memcpy(&rawTimestamp, header + 8, sizeof(rawTimestamp));
+            int64_t remoteNs = NtpClient::ntpToNs(rawTimestamp) + kSecondsFrom1900To1970 * kSecondNs;
+            int64_t expected = 0;
+            videoArrivalOffsetNs_.compare_exchange_strong(expected, NtpClient::monotonicNowNs() - remoteNs);
+            uint64_t pts = static_cast<uint64_t>(ntp_.remoteToLocal(remoteNs));
 
-        if (packetType == 0x01 && (header[6] == 0x56 || header[6] == 0x5e)) {
-            LOGI("Sender paused the video stream (display asleep)");
-        } else if (packetType == 0x01 && (header[6] == 0x16 || header[6] == 0x1e)) {
-            LOGI("Sender resumed the video stream");
-        }
-
-        vPacketCount++;
-        if (vPacketCount % 300 == 1) {
-            LOGI("Video stream active: frame #%" PRIu64 " type=0x%02x payloadLen=%u",
-                 vPacketCount, packetType, payloadLen);
-        }
-
-        if (payloadLen == 0) {
-            continue;
-        }
-
-        if (payloadLen > kMaxVideoPayloadBytes) {
-            // The payload cannot be skipped reliably, so the stream framing is lost: drop the connection.
-            LOGW("Invalid video packet (payloadLen=%u type=0x%02x); closing video connection", payloadLen, packetType);
-            break;
-        }
-
-        if (payload.size() < payloadLen) {
-            payload.resize(payloadLen);
-        }
-        if (!recvExact(payload.data(), payloadLen)) break;
-
-        if (packetType == 0x01) {
-            LOGI("Video SPS/PPS config packet: payloadLen=%u", payloadLen);
-            std::lock_guard<std::mutex> lock(videoParserMutex_);
-            videoParser_.parseSpsPps(payload.data(), payloadLen);
-        } else if (packetType == 0x00) {
-            if (crypto_.hasVideoKey()) {
-                crypto_.decryptVideoPayload(payload.data(), payloadLen);
+            if (packetType == 0x01 && (header[6] == 0x56 || header[6] == 0x5e)) {
+                LOGI("Sender paused the video stream (display asleep)");
+            } else if (packetType == 0x01 && (header[6] == 0x16 || header[6] == 0x1e)) {
+                LOGI("Sender resumed the video stream");
             }
-            std::lock_guard<std::mutex> lock(videoParserMutex_);
-            videoParser_.parsePayload(payload.data(), payloadLen, pts);
-        } else if (packetType == 0x05) {
-            // Periodic AirPlay mirror streaming performance report (unencrypted plist, sent ~1/s)
-            // Do not decrypt or forward to H.264 parser.
-        } else {
-            LOGI("Unknown video packet type=0x%02x payloadLen=%u", packetType, payloadLen);
+
+            vPacketCount++;
+            if (vPacketCount % 300 == 1) {
+                LOGI("Video stream active: frame #%" PRIu64 " type=0x%02x payloadLen=%u",
+                     vPacketCount, packetType, payloadLen);
+            }
+
+            if (payloadLen == 0) {
+                continue;
+            }
+
+            if (payloadLen > kMaxVideoPayloadBytes) {
+                // The payload cannot be skipped reliably, so the stream framing is lost: drop the connection.
+                LOGW("Invalid video packet (payloadLen=%u type=0x%02x); closing video connection", payloadLen, packetType);
+                break;
+            }
+
+            if (payload.size() < payloadLen) {
+                payload.resize(payloadLen);
+            }
+            if (!recvExact(payload.data(), payloadLen)) break;
+
+            if (packetType == 0x01) {
+                LOGI("Video SPS/PPS config packet: payloadLen=%u", payloadLen);
+                std::lock_guard<std::mutex> lock(videoParserMutex_);
+                videoParser_.parseSpsPps(payload.data(), payloadLen);
+            } else if (packetType == 0x00) {
+                if (crypto_.hasVideoKey()) {
+                    crypto_.decryptVideoPayload(payload.data(), payloadLen);
+                }
+                std::lock_guard<std::mutex> lock(videoParserMutex_);
+                videoParser_.parsePayload(payload.data(), payloadLen, pts);
+            } else if (packetType == 0x05) {
+                // Periodic AirPlay mirror streaming performance report (unencrypted plist, sent ~1/s)
+                // Do not decrypt or forward to H.264 parser.
+            } else {
+                LOGI("Unknown video packet type=0x%02x payloadLen=%u", packetType, payloadLen);
+            }
         }
+    } catch (...) {
+        // e.g. no memory for a frame: this video connection ends, the cleanup below still runs.
+        logCaught("the mirroring video connection");
     }
 
     {
@@ -734,8 +798,22 @@ void RaopRtspServer::handleVideoClientConnection(int clientFd) {
 }
 
 bool RaopRtspServer::readRtspRequest(int clientFd, std::string& pending, RtspRequest& req,
-                                     const std::function<bool()>& shouldAbort) {
+                                     const std::function<bool()>& shouldAbort,
+                                     const std::function<size_t(const RtspRequest&)>& bodyLimit) {
     req = RtspRequest{};
+
+    // A sender that trickles a header or an announced body would otherwise hold this thread and
+    // its buffer for as long as it likes: the clock starts with the first byte of a request.
+    auto started = std::chrono::steady_clock::now();
+    auto overdue = [&started]() { return std::chrono::steady_clock::now() - started > kRequestTimeout; };
+    auto receive = [&]() {
+        bool firstBytes = pending.empty();
+        if (!recvMore(clientFd, pending, [&]() { return shouldAbort() || (!pending.empty() && overdue()); })) return false;
+        if (firstBytes) started = std::chrono::steady_clock::now();
+        if (!overdue()) return true;
+        LOGW("RTSP request still incomplete after %d s; closing connection", static_cast<int>(kRequestTimeout.count()));
+        return false;
+    };
 
     size_t headerEnd;
     for (;;) {
@@ -753,7 +831,7 @@ bool RaopRtspServer::readRtspRequest(int clientFd, std::string& pending, RtspReq
             LOGW("RTSP request header exceeds %zu bytes; closing connection", kMaxRtspHeaderBytes);
             return false;
         }
-        if (!recvMore(clientFd, pending, shouldAbort)) return false;
+        if (!receive()) return false;
     }
 
     std::istringstream stream(pending.substr(0, headerEnd));
@@ -778,14 +856,15 @@ bool RaopRtspServer::readRtspRequest(int clientFd, std::string& pending, RtspReq
         req.headers[key] = val;
     }
 
-    if (contentLength > kMaxRtspBodyBytes) {
-        LOGW("RTSP body of %zu bytes exceeds limit; closing connection", contentLength);
+    size_t limit = bodyLimit(req);
+    if (contentLength > limit) {
+        LOGW("RTSP body of %zu bytes exceeds the limit of %zu; closing connection", contentLength, limit);
         return false;
     }
 
     size_t bodyStart = headerEnd + 4;
     while (pending.size() < bodyStart + contentLength) {
-        if (!recvMore(clientFd, pending, shouldAbort)) return false;
+        if (!receive()) return false;
     }
     req.body.assign(pending.begin() + static_cast<std::ptrdiff_t>(bodyStart),
                     pending.begin() + static_cast<std::ptrdiff_t>(bodyStart + contentLength));
@@ -838,52 +917,69 @@ void RaopRtspServer::handleClientConnection(int clientFd, const std::string& cli
         return false;
     };
 
-    while (isRunning_.load() && readRtspRequest(clientFd, pending, req, shouldAbort)) {
-        lastRequest = std::chrono::steady_clock::now();
-        bool isHttp = req.version.rfind("HTTP/", 0) == 0;
-        // Checked before the connection counts as casting, so a refused one is never tracked with
-        // the sender's casting connections.
-        if (isHttp && !castAllowed(req, clientIp, connectionId)) {
-            LOGW("Video casting request %s %s from connection #%" PRIu64 " (%s) without pair-verify; PIN pairing required",
-                 req.method.c_str(), req.uri.c_str(), connectionId, clientIp.c_str());
-            RtspResponse denied;
-            denied.protocol = "HTTP/1.1";
-            denied.statusCode = 403;
-            denied.statusMessage = "Forbidden";
-            std::string serialized = denied.serialize();
-            sendAll(clientFd, serialized.data(), serialized.size());
-            break;
+    // Large bodies are only read for the session's owner (cover art) and for a casting session
+    // that is waiting for its playlists (and, with the PIN on, is let in at all).
+    auto bodyLimit = [this, connectionId, &clientIp](const RtspRequest& head) -> size_t {
+        if (sessionConnection_.load() == connectionId) return kMaxRtspBodyBytes;
+        if (head.version.rfind("HTTP/", 0) == 0 && videoCast_.awaitsPlaylist(headerValue(head, "x-apple-session-id")) &&
+            castAllowed(head, clientIp, connectionId)) {
+            return kMaxRtspBodyBytes;
         }
-        std::string appleSessionId;
-        for (const auto& kv : req.headers) {
-            if (toLower(kv.first) == "x-apple-session-id") appleSessionId = kv.second;
-        }
-        if (!castConnection && !appleSessionId.empty() && isHttp) {
-            castConnection = true;
-            std::lock_guard<std::mutex> lock(castMutex_);
-            castFds_.insert(clientFd);
-        }
+        return kMaxUnownedRtspBodyBytes;
+    };
 
-        RtspResponse resp = processRtspRequest(req, clientIp, connectionId, clientFd);
-        std::string serialized = resp.serialize();
-        if (!sendAll(clientFd, serialized.data(), serialized.size())) break;
-        if (resp.closeConnection) {
-            LOGW("Closing connection #%" PRIu64 " after rejected request", connectionId);
-            break;
-        }
-        if (resp.becomeReverse) {
-            // PTTH: from now on the receiver sends requests (events) and the sender answers them.
-            videoCast_.attachReverseConnection(clientFd, appleSessionId);
-            char discard[4096];
-            for (;;) {
-                ssize_t n = recv(clientFd, discard, sizeof(discard), 0);
-                if (n > 0) continue; // The sender's replies to our events
-                if (n < 0 && (errno == EINTR || ((errno == EAGAIN || errno == EWOULDBLOCK) && isRunning_.load()))) continue;
+    // No request may take the process down. Whatever a parser or handler throws for a malformed
+    // request ends this connection only, and the cleanup below still runs.
+    try {
+        while (isRunning_.load() && readRtspRequest(clientFd, pending, req, shouldAbort, bodyLimit)) {
+            lastRequest = std::chrono::steady_clock::now();
+            bool isHttp = req.version.rfind("HTTP/", 0) == 0;
+            // Checked before the connection counts as casting, so a refused one is never tracked with
+            // the sender's casting connections.
+            if (isHttp && !castAllowed(req, clientIp, connectionId)) {
+                LOGW("Video casting request %s %s from connection #%" PRIu64 " (%s) without pair-verify; PIN pairing required",
+                     req.method.c_str(), req.uri.c_str(), connectionId, clientIp.c_str());
+                RtspResponse denied;
+                denied.protocol = "HTTP/1.1";
+                denied.statusCode = 403;
+                denied.statusMessage = "Forbidden";
+                std::string serialized = denied.serialize();
+                sendAll(clientFd, serialized.data(), serialized.size());
                 break;
             }
-            videoCast_.detachReverseConnection(clientFd);
-            break;
+            std::string appleSessionId;
+            for (const auto& kv : req.headers) {
+                if (toLower(kv.first) == "x-apple-session-id") appleSessionId = kv.second;
+            }
+            if (!castConnection && !appleSessionId.empty() && isHttp) {
+                castConnection = true;
+                std::lock_guard<std::mutex> lock(castMutex_);
+                castFds_.insert(clientFd);
+            }
+
+            RtspResponse resp = processRtspRequest(req, clientIp, connectionId, clientFd);
+            std::string serialized = resp.serialize();
+            if (!sendAll(clientFd, serialized.data(), serialized.size())) break;
+            if (resp.closeConnection) {
+                LOGW("Closing connection #%" PRIu64 " after rejected request", connectionId);
+                break;
+            }
+            if (resp.becomeReverse) {
+                // PTTH: from now on the receiver sends requests (events) and the sender answers them.
+                videoCast_.attachReverseConnection(clientFd, appleSessionId);
+                char discard[4096];
+                for (;;) {
+                    ssize_t n = recv(clientFd, discard, sizeof(discard), 0);
+                    if (n > 0) continue; // The sender's replies to our events
+                    if (n < 0 && (errno == EINTR || ((errno == EAGAIN || errno == EWOULDBLOCK) && isRunning_.load()))) continue;
+                    break;
+                }
+                videoCast_.detachReverseConnection(clientFd);
+                break;
+            }
         }
+    } catch (...) {
+        logCaught("an RTSP connection");
     }
 
     if (castConnection) {
@@ -1354,6 +1450,21 @@ RtspResponse RaopRtspServer::processRtspRequest(const RtspRequest& req, const st
             resp.statusMessage = "Conflict";
             return resp;
         }
+        // With PIN pairing on these need a paired connection as well (SETUP and RECORD check it
+        // themselves below).
+        if (m != "SETUP" && m != "RECORD" && !pinAllows(connectionId)) {
+            LOGW("%s from connection #%" PRIu64 " without pairing; PIN pairing required", m.c_str(), connectionId);
+            resp.statusCode = 470;
+            resp.statusMessage = "Connection Authorization Required";
+            return resp;
+        }
+        // A connection without a session has nothing to set or end: a stranger's volume, track
+        // details and cover art are not applied to the TV.
+        if ((m == "SET_PARAMETER" || m == "TEARDOWN") && owner != connectionId) {
+            LOGW("%s from connection #%" PRIu64 " ignored: it has no session", m.c_str(), connectionId);
+            resp.headers["Session"] = "1";
+            return resp;
+        }
     }
 
     if (req.method == "OPTIONS") {
@@ -1792,27 +1903,55 @@ void RaopRtspServer::audioUdpLoop() {
 
     std::vector<uint8_t> packetBuf(kMaxAudioPacketBytes, 0);
 
+    // A datagram from the session's sender, or -1: anything else on the LAN could otherwise push
+    // the real audio out of the buffer, play its own, or forge the RTCP sync.
+    auto receiveFromSender = [this, &packetBuf](int fd) -> ssize_t {
+        sockaddr_in from{};
+        socklen_t fromLen = sizeof(from);
+        ssize_t n = recvfrom(fd, packetBuf.data(), packetBuf.size(), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n < 0 || isSessionSenderAddress(from.sin_addr.s_addr)) return n;
+        static uint64_t ignored = 0;
+        if (ignored++ % 1000 == 0) {
+            char ip[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+            LOGW("Ignoring audio datagrams from %s: not the session's sender", ip);
+        }
+        return -1;
+    };
+
     while (isRunning_.load()) {
-        pollfd fds[2] = {{dataFd, POLLIN, 0}, {controlFd, POLLIN, 0}};
-        int ready = poll(fds, 2, kAudioPollMs);
+        // The sockets live as long as this thread: an exception costs one packet, not the audio.
+        try {
+            pollfd fds[2] = {{dataFd, POLLIN, 0}, {controlFd, POLLIN, 0}};
+            int ready = poll(fds, 2, kAudioPollMs);
 
-        if (ready > 0 && (fds[1].revents & POLLIN)) {
-            ssize_t n = recv(controlFd, packetBuf.data(), packetBuf.size(), 0);
-            if (n >= 4) handleAudioControlPacket(packetBuf.data(), static_cast<size_t>(n));
-        }
-        if (ready > 0 && (fds[0].revents & POLLIN)) {
-            ssize_t n = recv(dataFd, packetBuf.data(), packetBuf.size(), 0);
-            if (n >= 12) handleAudioDataPacket(packetBuf.data(), static_cast<size_t>(n));
-        }
+            if (ready > 0 && (fds[1].revents & POLLIN)) {
+                ssize_t n = receiveFromSender(controlFd);
+                if (n >= 4) handleAudioControlPacket(packetBuf.data(), static_cast<size_t>(n));
+            }
+            if (ready > 0 && (fds[0].revents & POLLIN)) {
+                ssize_t n = receiveFromSender(dataFd);
+                if (n >= 12) handleAudioDataPacket(packetBuf.data(), static_cast<size_t>(n));
+            }
 
-        // Runs on timeouts too, so a packet awaiting a retransmission is released once its wait expires.
-        drainAudioBuffer();
-        requestAudioResend(controlFd);
+            // Runs on timeouts too, so a packet awaiting a retransmission is released once its wait expires.
+            drainAudioBuffer();
+            requestAudioResend(controlFd);
+        } catch (...) {
+            logCaught("the audio thread");
+        }
     }
 
     close(dataFd);
     close(controlFd);
     LOGI("Audio UDP receiver thread exited.");
+}
+
+bool RaopRtspServer::isSessionSenderAddress(uint32_t address) {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    in_addr sender{};
+    return !sessionClientIp_.empty() && inet_pton(AF_INET, sessionClientIp_.c_str(), &sender) == 1 &&
+           sender.s_addr == address;
 }
 
 void RaopRtspServer::handleAudioDataPacket(uint8_t* packet, size_t length) {
