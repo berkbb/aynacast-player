@@ -132,10 +132,13 @@ When an Apple client connects to TCP port 7000, the C++ engine processes:
 - Now playing: `SET_PARAMETER` with `application/x-dmap-tagged` (title/artist/album), `image/jpeg|png` (cover art) and `progress:` feeds the Now Playing screen.
 - Audio RTP: packets are reordered in a 256-slot buffer; a gap triggers one retransmission request (`0x80 0xD5`) to the sender's control port, retransmissions (`0x56`) fill it, and a missing run is skipped after 60 ms so playback never stalls.
 - `POST /fp-setup`: Simulates FairPlay key derivation phase 1/2 (the phase-2 mode byte must be 0–3). Only FairPlay version 3 is implemented; the macOS Music app's version 2 is rejected (logged with its version byte).
-- Classic AirPlay (the "(Mac)" entry): any request with `Apple-Challenge` gets an `Apple-Response` (RSA PKCS#1 signature over challenge + receiver IP + MAC, padded to 32 bytes, done in Kotlin `AirPortRsa` via JNI); `ANNOUNCE` carries an SDP (`a=rtpmap:96 AppleLossless`, `a=fmtp`, `a=rsaaeskey` RSA-OAEP, `a=aesiv`); `SETUP` with a `Transport` header (sender control/timing ports) is answered with the receiver's ports and starts NTP and ALAC; the audio key is used as is (no pair-verify hashing). With the PIN on, `ANNOUNCE` gets `401` with an HTTP Digest challenge (realm `raop`, a fresh nonce per connection) and `PinPairingManager.checkClassicDigest` (logic in `ClassicDigest.kt`) verifies the on-screen code. The code a Mac paired with is kept with its `DACP-ID` as its password; later connections must prove that password (the `DACP-ID` alone proves nothing: it is a header the sender chooses and Macs announce it in `_dacp._tcp`). A paired Mac that does not answer the challenge within 3 s gets a new code on screen; a wrong password counts towards the PIN lockout. Classic senders send no `/feedback`, so their session ends after 120 s without requests or audio.
+- Classic AirPlay (the "(Mac)" entry): any request with `Apple-Challenge` gets an `Apple-Response` (RSA PKCS#1 signature over challenge + receiver IP + MAC, padded to 32 bytes, done in Kotlin `AirPortRsa` via JNI); `ANNOUNCE` carries an SDP (`a=rtpmap:96 AppleLossless`, `a=fmtp`, `a=rsaaeskey` RSA-OAEP, `a=aesiv`); `SETUP` with a `Transport` header (sender control/timing ports) is answered with the receiver's ports and starts NTP and ALAC; the audio key is used as is (no pair-verify hashing). With the PIN on, `ANNOUNCE` gets `401` with an HTTP Digest challenge (realm `raop`, a fresh nonce per connection) and `PinPairingManager.checkClassicDigest` (logic in `ClassicDigest.kt`) verifies the on-screen code. The code a Mac paired with is kept with its `DACP-ID` as its password; later connections must prove that password (the `DACP-ID` alone proves nothing: it is a header the sender chooses and Macs announce it in `_dacp._tcp`). A paired Mac that does not answer the challenge within 3 s gets a new code on screen; a wrong password counts towards the PIN lockout.
+- PIN lockout (`PinLockout`, pure Kotlin): 9 wrong codes lock pairing for 5 minutes; after a lock every 3 further wrong codes lock it again for twice as long, up to 24 hours. The count and the lock are stored (`pin_failures`, `pin_locked_until`, `pin_last_failure` in the paired-devices preferences) and only return to zero with a right code, after 7 days without a wrong one, or when the PIN setting is turned on at the TV. At most 6 new codes are shown in 10 minutes. Classic senders send no `/feedback`, so their session ends after 120 s without requests or audio.
 - Handshake state (pair-verify ECDH secret and signature keys, FairPlay key message) is kept per RTSP connection and forgotten when it closes; the session keys are derived from the handshake of the connection that sends the session `SETUP`.
-- Session ownership: the connection that sends the session `SETUP` (the one carrying `ekey`/`timingPort`) owns the session. Other connections get `409 Conflict` for `SETUP` streams, `RECORD`, `TEARDOWN`, `SET_PARAMETER`, `GET_PARAMETER`, `FLUSH` and `PAUSE`; a new session `SETUP` from another connection takes the session over and shuts the old connection down (Apple TV / UxPlay `-nohold` behaviour). A connection that sends a stream `SETUP` or `RECORD` while no session exists becomes the owner. With PIN pairing on, every `SETUP` and `RECORD` requires a completed pair-verify on that connection (`470` otherwise). The mirroring video port only accepts a connection from the IP of an established session.
-- Limits: 32 open connections, 8 MB request bodies, idle connections closed after 120 s unless they own the session, belong to video casting or come from the session sender's IP; binary plists are parsed with an object-visit cap and a copy budget (4× the document + 1 MB).
+- Session ownership: the connection that sends the session `SETUP` (the one carrying `ekey`/`timingPort`) owns the session. Other connections get `409 Conflict` for `SETUP` streams, `RECORD`, `TEARDOWN`, `SET_PARAMETER`, `GET_PARAMETER`, `FLUSH` and `PAUSE`; a new session `SETUP` from another connection takes the session over and shuts the old connection down (Apple TV / UxPlay `-nohold` behaviour). A connection that sends a stream `SETUP` or `RECORD` while no session exists becomes the owner. With PIN pairing on, every `SETUP`, `RECORD`, `SET_PARAMETER`, `GET_PARAMETER`, `FLUSH`, `PAUSE` and `TEARDOWN` requires a completed pair-verify on that connection (`470` otherwise). `SET_PARAMETER` and `TEARDOWN` from a connection that owns no session are answered `200` and not applied. The mirroring video port only accepts a connection from the IP of an established session, and the audio UDP ports (data and control) only take datagrams from that IP.
+- Limits: 32 open connections, of which one address may hold 12 (loopback, where the TV's own player fetches playlists, 16); request bodies up to 64 KB, and up to 8 MB only on the connection that owns the session or for a casting session that is waiting for playlists; a request must be complete 30 s after its first byte; a condensed playlist expands to at most 32 MB; idle connections closed after 120 s unless they own the session, belong to video casting or come from the session sender's IP; binary plists are parsed with an object-visit cap and a copy budget (4× the document + 1 MB).
+- Exceptions: no server thread lets one out (an uncaught exception would terminate the app). A connection or mirroring-video thread logs it, runs its cleanup and closes that connection; the audio and timing threads skip the packet or round; the accept loops log it and keep accepting.
+- Logging: cast media URLs are logged as scheme, host and path only (`urlForLog` in `video_cast.cpp`, `VideoCastSession.urlForLog`); query strings carry access tokens.
 - Identity: the Ed25519 key is derived from a 32-byte seed stored by `ServerIdentityStore` (`setIdentitySeed` before `initNativeServer`), so `pk` is stable across restarts.
 - `SETUP rtsp://...`: Binary-plist SETUP. Session setup (`ekey`/`eiv`) and stream type 110 answer with the video TCP data port 7100; stream type 96 answers with audio UDP data/control ports 7011/7012. The audio codec is taken from `ct` (2 = ALAC decoded natively, 4 = AAC-LC, 8 = AAC-ELD decoded by MediaCodec).
 - `RECORD`: Starts the session (`onStreamStarted()`). The player activity opens when mirrored video actually starts (first SPS/PPS), so audio-only AirPlay keeps the current TV app on screen.
@@ -143,7 +146,7 @@ When an Apple client connects to TCP port 7000, the C++ engine processes:
 
 ### C. Video Pipeline
 - Input: H.264 NAL units (AVCC length-prefixed or raw stream).
-- Parsing: `h264_stream_parser.cpp` inspects NAL headers, extracts SPS (`type 7`) and PPS (`type 8`), and wraps payloads in standard Annex B start codes (`0x00000001`).
+- Parsing: `h264_stream_parser.cpp` inspects NAL headers, extracts SPS (`type 7`) and PPS (`type 8`), and wraps payloads in standard Annex B start codes (`0x00000001`). NAL lengths are checked with `avccNalFits`, which subtracts instead of adding so it cannot wrap where `size_t` has 32 bits (armeabi-v7a).
 - Hardware Decoding: `VideoDecoderEngine.kt` injects SPS/PPS as `csd-0` and `csd-1` into Android `MediaCodec` with `KEY_PRIORITY = 0` and vendor low-latency keys; `KEY_LOW_LATENCY` only when the decoder advertises `FEATURE_LowLatency` (on Android 11 a decoder that rejects it fails `configure()`). A failing hardware decoder is retried once without the optional keys before the software fallback. Frames go through `GlVideoRenderer` (letterboxing) to the `SurfaceView`.
 
 ### D. Audio Output
@@ -178,14 +181,18 @@ Native AirPlay core (C++) regression tests run on the development machine with A
 They build the core for the host and drive it over real sockets like an Apple sender (split and pipelined
 RTSP requests, SETUP/TEARDOWN plists, AAC/ALAC audio routing, dropped connections, shutdown with live clients,
 session ownership and takeover, PIN gate, video casting / FCUP ordering, classic AirPlay RSA/SDP/Transport
-and its Digest PIN, the PIN gate for video casting, hostile plists, connection limits):
+and its Digest PIN, the PIN gate for video casting, hostile plists, connection and request limits, the
+audio source check, exceptions thrown on server threads, and, through the harness's `SELFTEST` command,
+what sockets on a 64-bit host cannot reach: the NAL length check with 32-bit sizes and the playlist cap):
 ```bash
 ./tools/native-host-tests/run.sh
 ```
 Requires `clang`, `clang++` and a `python3` with the `cryptography` package (set `PYTHON=...` to pick
 one); uses TCP ports 17000/17100 and UDP 7011/7012. The PIN-gate checks from another address connect
 through the machine's LAN IPv4 address; they print `SKIP` when nothing answers there (the macOS
-firewall holds the freshly built harness's non-loopback connections).
+firewall holds the freshly built harness's non-loopback connections). The per-address connection cap
+and the audio source check instead send from a socket bound to the LAN address to `127.0.0.1`, which
+the firewall does not hold; they print `SKIP` only on a machine without a LAN address.
 
 To run static analysis and lint vital checks:
 ```bash
@@ -205,6 +212,12 @@ The automated release workflow compiles both universal and split APKs:
 # Or double-click in macOS Finder
 ./AynaCastTV-Package.command
 ```
+
+The release package is refused (non-zero exit, `dist/` left empty) when an APK's signing certificate
+differs from `release-cert.sha256`, when `apksigner` is not found under the SDK's `build-tools`, or
+when the fingerprint file is missing; the script also sets `AYNACAST_REQUIRE_RELEASE_SIGNING=1`, which
+makes Gradle fail instead of signing with the debug key. For a local test build only:
+`AYNACAST_ALLOW_UNVERIFIED_SIGNING=1 ./package_tv.sh release` (adds `UNVERIFIED-SIGNING.txt` to `dist/`).
 
 Output directory: `dist/`
 - `AynaCastTV-v1.5.1-universal-release.apk` (All architectures)

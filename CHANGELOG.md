@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Security
+- **One request could end the app:** `POST /play` in the legacy text form with nothing after `Content-Location:` threw `std::out_of_range` on a connection thread, and an uncaught exception there terminates the whole process (service, playback and screens). The empty location is now answered with `400`, and no server thread lets an exception out any more: connection, mirroring video, audio, timing and accept threads log it and carry on (a connection is closed, the audio thread skips one packet). The expansion of YouTube's condensed playlists, whose size the sender chooses, is capped at 32 MB. Native host tests: the request itself, an exception thrown from a callback on a connection thread and on the audio thread, the playlist cap.
+- **Mirroring video length check on 32-bit TVs:** `offset + 4 + naluLen` wrapped around on `armeabi-v7a` (32-bit `size_t`), so a NAL length of `0xFFFFFFFC` passed the check; the check now subtracts instead of adding (`avccNalFits`). A start code that ends a packet was read one byte past its end. Native host tests: both packets over the video port under AddressSanitizer, and the check itself with 32-bit sizes.
+- **Audio only from the session's sender:** the audio and control UDP ports (7011 / 7012) took datagrams from any address, so another device on the network could push the real audio out of the buffer, play its own or forge the timing; datagrams from an address other than the session's are now ignored. Native host test.
+- **PIN guessing:** nine wrong codes locked pairing for five minutes and the count then started again, which allowed about 2,600 guesses a day. The lock now doubles each time (5 minutes up to 24 hours), every further lock takes only three more wrong codes, and the count is kept across restarts and returns to zero only with a right code, after a week without a wrong one, or when the code requirement is turned on again in Settings (33 guesses on the first day, 3 a day after that). New codes are rationed to six in ten minutes, since any device can ask for one. The lock screen says how long the lock lasts, and the Paired Devices window shows the number of wrong codes when there are any (Turkish, English, Romanian). Unit: `PinLockoutTest`.
+- **PIN gate for the remaining session requests:** `SET_PARAMETER`, `GET_PARAMETER`, `FLUSH`, `PAUSE` and `TEARDOWN` now need a paired connection when the PIN is on (`470`), like `SETUP` and `RECORD`; and `SET_PARAMETER` / `TEARDOWN` from a connection that has no session are answered without being applied, so a stranger can no longer set the volume or plant a title and cover art while nothing plays. Native host tests.
+- **Connection and request limits:** one address may hold 12 of the 32 connections (16 for the TV's own player on loopback) instead of all of them; request bodies above 64 KB are only read from the connection that owns the session (cover art) or from a casting session that is waiting for playlists, where 8 MB stays the limit; a request that is not complete 30 seconds after its first byte closes the connection. Native host tests.
+- **Cast URLs in the log:** release builds logged the full media URL of a video cast, access tokens included; the log now has scheme, host and path only (native core and `VideoCastActivity`). Unit: `VideoCastSessionTest`; native host test.
+- **Update file name:** the in-app update saved the download under the asset name the server sent; a name that is not a plain file name (path separators, a leading dot) is no longer taken. Unit: `SelfUpdateLogicTest`.
+
+### Changed
+- **`package_tv.sh release` refuses a wrongly signed package:** a signing certificate that differs from `release-cert.sha256`, a missing `apksigner` or a missing expected fingerprint now ends the script with an error and leaves `dist/` empty, where it used to print a warning and finish; every release APK is checked before anything is copied, and the script no longer stops silently when no `apksigner` is installed. Gradle fails instead of signing with the debug key when the script runs it. `AYNACAST_ALLOW_UNVERIFIED_SIGNING=1 ./package_tv.sh release` is the way to a local test build (it adds `UNVERIFIED-SIGNING.txt` to `dist/`). A plain `./gradlew assembleRelease` keeps its debug-key fallback.
+
+---
+
 ## [1.7.1] - 2026-11-30
 
 ### Fixed
