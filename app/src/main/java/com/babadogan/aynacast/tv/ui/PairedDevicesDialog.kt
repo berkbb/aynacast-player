@@ -55,7 +55,9 @@ fun PairedDevicesDialog(
     language: AppLanguage,
     onRemove: (PinPairingManager.PairedDevice) -> Unit,
     onForgetAll: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    // Wrong codes since the last pairing: shown when there are any, so guessing does not go unseen.
+    failedAttempts: Int = 0
 ) {
     // Nothing left to manage after the last removal.
     LaunchedEffect(devices.isEmpty()) {
@@ -90,6 +92,14 @@ fun PairedDevicesDialog(
                     onRemove = { onRemove(device) }
                 )
             }
+        }
+        if (failedAttempts > 0) {
+            Text(
+                text = AirPlayStrings.pinFailedAttempts(failedAttempts, language),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 14.sp,
+                modifier = Modifier.padding(top = 12.dp)
+            )
         }
         Spacer(Modifier.padding(top = 20.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

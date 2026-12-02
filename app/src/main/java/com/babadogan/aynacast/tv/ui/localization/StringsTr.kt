@@ -263,8 +263,8 @@ internal object StringsTr : AppStrings {
     override fun pinLockedTitle(): String =
         "Çok fazla hatalı deneme"
 
-    override fun pinLockedSubtitle(): String =
-        "5 dakika sonra tekrar deneyin"
+    override fun pinLockedSubtitle(minutes: Int): String =
+        if (minutes >= 120) "${(minutes + 59) / 60} saat sonra tekrar deneyin" else "$minutes dakika sonra tekrar deneyin"
 
     override fun pinCancelledTitle(): String =
         "Eşleşme iptal edildi"
@@ -340,6 +340,9 @@ internal object StringsTr : AppStrings {
 
     override fun pairedDevicesDesc(): String =
         "Kaldırılan cihaz bir sonraki bağlantısında yeniden kod girmelidir."
+
+    override fun pinFailedAttempts(count: Int): String =
+        "Son eşleşmeden beri girilen hatalı kod: $count"
 
     override fun pairedDeviceUnknown(): String =
         "Bilinmeyen cihaz"

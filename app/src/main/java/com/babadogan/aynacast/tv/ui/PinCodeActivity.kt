@@ -152,7 +152,8 @@ class PinCodeActivity : ComponentActivity() {
                 active = false, symbol = "!", accent = AppleAccentOrange
             )
             Outcome.LOCKED -> StatusCard(
-                AirPlayStrings.pinLockedTitle(language), AirPlayStrings.pinLockedSubtitle(language),
+                AirPlayStrings.pinLockedTitle(language),
+                AirPlayStrings.pinLockedSubtitle(PinPairingManager.lockRemainingMinutes().coerceAtLeast(1), language),
                 active = false, symbol = "!", accent = AppleAccentOrange
             )
             Outcome.CANCELLED -> StatusCard(

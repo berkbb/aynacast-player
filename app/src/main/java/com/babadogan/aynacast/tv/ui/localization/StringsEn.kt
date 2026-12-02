@@ -263,8 +263,11 @@ internal object StringsEn : AppStrings {
     override fun pinLockedTitle(): String =
         "Too many wrong codes"
 
-    override fun pinLockedSubtitle(): String =
-        "Try again in 5 minutes"
+    override fun pinLockedSubtitle(minutes: Int): String = when {
+        minutes >= 120 -> "Try again in ${(minutes + 59) / 60} hours"
+        minutes == 1 -> "Try again in 1 minute"
+        else -> "Try again in $minutes minutes"
+    }
 
     override fun pinCancelledTitle(): String =
         "Pairing cancelled"
@@ -340,6 +343,9 @@ internal object StringsEn : AppStrings {
 
     override fun pairedDevicesDesc(): String =
         "A removed device has to enter a code again the next time it connects."
+
+    override fun pinFailedAttempts(count: Int): String =
+        "Wrong codes entered since the last pairing: $count"
 
     override fun pairedDeviceUnknown(): String =
         "Unknown device"

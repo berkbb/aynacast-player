@@ -179,7 +179,7 @@ object AirPlayStrings {
 
     fun pinLockedTitle(lang: AppLanguage): String = table(lang).pinLockedTitle()
 
-    fun pinLockedSubtitle(lang: AppLanguage): String = table(lang).pinLockedSubtitle()
+    fun pinLockedSubtitle(minutes: Int, lang: AppLanguage): String = table(lang).pinLockedSubtitle(minutes)
 
     fun pinCancelledTitle(lang: AppLanguage): String = table(lang).pinCancelledTitle()
 
@@ -231,6 +231,8 @@ object AirPlayStrings {
     fun pinPairedDevices(count: Int, lang: AppLanguage): String = table(lang).pinPairedDevices(count)
 
     fun pairedDevicesDesc(lang: AppLanguage): String = table(lang).pairedDevicesDesc()
+
+    fun pinFailedAttempts(count: Int, lang: AppLanguage): String = table(lang).pinFailedAttempts(count)
 
     fun pairedDeviceUnknown(lang: AppLanguage): String = table(lang).pairedDeviceUnknown()
 

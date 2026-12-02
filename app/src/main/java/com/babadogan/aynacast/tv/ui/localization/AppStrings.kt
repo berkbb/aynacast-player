@@ -93,7 +93,7 @@ internal interface AppStrings {
     fun pinWrongCodeTitle(): String
     fun pinRetrySubtitle(): String
     fun pinLockedTitle(): String
-    fun pinLockedSubtitle(): String
+    fun pinLockedSubtitle(minutes: Int): String
     fun pinCancelledTitle(): String
     fun castPreparingTitle(): String
     fun castPreparingSubtitle(): String
@@ -119,6 +119,7 @@ internal interface AppStrings {
     fun pinOn(): String
     fun pinPairedDevices(count: Int): String
     fun pairedDevicesDesc(): String
+    fun pinFailedAttempts(count: Int): String
     fun pairedDeviceUnknown(): String
     fun pairedDeviceSince(date: String): String
     fun pairedDeviceRemove(): String

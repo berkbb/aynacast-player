@@ -263,8 +263,13 @@ internal object StringsRo : AppStrings {
     override fun pinLockedTitle(): String =
         "Prea multe coduri greșite"
 
-    override fun pinLockedSubtitle(): String =
-        "Încercați din nou peste 5 minute"
+    // Romanian puts "de" after numbers ending in 00 or 20-99: "5 minute", "20 de minute".
+    override fun pinLockedSubtitle(minutes: Int): String {
+        fun counted(n: Int, one: String, many: String) =
+            if (n == 1) one else if (n % 100 in 1..19) "$n $many" else "$n de $many"
+        val wait = if (minutes >= 120) counted((minutes + 59) / 60, "o oră", "ore") else counted(minutes, "un minut", "minute")
+        return "Încercați din nou peste $wait"
+    }
 
     override fun pinCancelledTitle(): String =
         "Asocierea a fost anulată"
@@ -340,6 +345,9 @@ internal object StringsRo : AppStrings {
 
     override fun pairedDevicesDesc(): String =
         "Un dispozitiv eliminat va trebui să introducă din nou un cod la următoarea conectare."
+
+    override fun pinFailedAttempts(count: Int): String =
+        "Coduri greșite introduse de la ultima asociere: $count"
 
     override fun pairedDeviceUnknown(): String =
         "Dispozitiv necunoscut"

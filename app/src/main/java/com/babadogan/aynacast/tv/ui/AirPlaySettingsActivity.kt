@@ -128,6 +128,7 @@ class AirPlaySettingsActivity : ComponentActivity() {
             val isServiceRunning by AirPlaySessionManager.isServiceRunning.collectAsState()
             val isVideoActive by AirPlaySessionManager.isVideoActive.collectAsState()
             val pairedDevices by PinPairingManager.pairedDeviceDetails.collectAsState()
+            val failedPinAttempts by PinPairingManager.failedAttempts.collectAsState()
             val isStreaming by AirPlaySessionManager.isStreaming.collectAsState()
             val nowPlaying by AirPlaySessionManager.nowPlaying.collectAsState()
             val isAudioActive by AirPlaySessionManager.isAudioActive.collectAsState()
@@ -244,7 +245,11 @@ class AirPlaySettingsActivity : ComponentActivity() {
                                 onLanguageChanged = { settingsRepo.setLanguage(it) },
                                 onThemeChanged = { settingsRepo.setThemeMode(it) },
                                 onAvSyncChanged = { settingsRepo.setAvSyncEnabled(it) },
-                                onPinRequiredChanged = { settingsRepo.setPinRequired(it) },
+                                onPinRequiredChanged = {
+                                    // Turning the code on at the TV also lifts a lock left by wrong codes.
+                                    if (it) PinPairingManager.clearLockout()
+                                    settingsRepo.setPinRequired(it)
+                                },
                                 onManagePairedDevices = { showPairedDevices = true },
                                 onKeepAliveChanged = { enabled ->
                                     settingsRepo.setKeepAliveInBackground(enabled)
@@ -300,7 +305,8 @@ class AirPlaySettingsActivity : ComponentActivity() {
                             language = appSettings.language,
                             onRemove = { PinPairingManager.forgetDevice(it.key) },
                             onForgetAll = { PinPairingManager.forgetAllDevices() },
-                            onDismiss = { showPairedDevices = false }
+                            onDismiss = { showPairedDevices = false },
+                            failedAttempts = failedPinAttempts
                         )
                     }
                     VolumeHud()
